@@ -703,6 +703,32 @@ class ContainerManagerTest(testtools.TestCase):
         self.assertEqual([('POST', url, {'Content-Length': '0'}, None)],
                          api.calls)
 
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_containers_execute_session_stdin_and_tty(self, connect):
+        for stdin, tty in ((True, True), (True, False), (False, True)):
+            url = self._execute_url(command='sh', run=False,
+                                    interactive=stdin, tty=tty)
+            api = utils.FakeAPI({url: {'POST': (
+                {}, {'proxy_url': 'ws://proxy.example:6784/?token=t'})}})
+            mgr = containers.ContainerManager(api)
+            session = mgr.execute_session(CONTAINER1['id'], ['sh'],
+                                          stdin=stdin, tty=tty)
+            self.assertIs(connect.return_value, session)
+            self.assertEqual([('POST', url, {'Content-Length': '0'}, None)],
+                             api.calls)
+        connect.assert_called_with('ws://proxy.example:6784/?token=t')
+
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_containers_execute_session_stdin_needs_1_42(self, connect):
+        api = utils.FakeAPI({})
+        api.api_version = api_versions.APIVersion('1.41')
+        mgr = containers.ContainerManager(api)
+        self.assertRaises(exceptions.UnsupportedVersion,
+                          mgr.execute_session, CONTAINER1['id'], ['sh'],
+                          stdin=True)
+        self.assertEqual([], api.calls)
+        connect.assert_not_called()
+
     def test_containers_kill(self):
         containers = self.mgr.kill(CONTAINER1['id'], signal)
         expect = [
