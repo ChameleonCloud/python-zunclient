@@ -18,12 +18,9 @@ import shlex
 import tarfile
 from urllib import parse
 
-from zunclient import api_versions
-from zunclient.common import base
-from zunclient.common import utils
+from zunclient import api_versions, exceptions
+from zunclient.common import base, utils
 from zunclient.common.websocketclient import k8s_exec
-from zunclient import exceptions
-
 
 CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'environment', 'workdir', 'labels', 'image_pull_policy',
@@ -35,7 +32,7 @@ CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'host', 'device_profiles', 'entrypoint']
 
 
-class CommandResult(object):
+class CommandResult:
     """A command that ran in a container and exited."""
 
     def __init__(self, container, args, returncode, stdout, stderr):
@@ -204,10 +201,25 @@ class ContainerManager(base.Manager):
         return self._action(id, '/execute',
                             qparams=kwargs)[1]
 
+    def execute_session(self, id, args, stdin=False, tty=False):
+        """Start a command over a websocket; return its ExecSession."""
+
+        command = args
+        if not isinstance(command, str):
+            # The server splits the command with shlex.split, which undoes
+            # shlex.join exactly.
+            command = shlex.join(command)
+        
+        # Instead of running when the REST API returns, the command begins
+        # execution when the websocket connects.
+        opts = {'command': command, 'run': False}
+        if stdin or tty:
+            opts.update(interactive=stdin, tty=tty)
+        response = self.execute(id, **opts)
+        return k8s_exec.connect(response['proxy_url'])
+
     def execute_run(self, id, args, check=False):
         """Run a command in the container and wait for it to exit.
-
-        There is no timeout.
 
         :param args: a list of arguments, or a command line (no shell).
         :param check: if True, raise CommandFailed on a nonzero exit code.
@@ -215,11 +227,8 @@ class ContainerManager(base.Manager):
         :raises k8s_exec.SessionError: if the session ended without the
             command's exit code, including when the program doesn't exist.
         """
-        session = self._exec_session(id, args)
-        try:
+        with self.execute_session(id, args) as session:
             stdout, stderr = session.read_all()
-        finally:
-            session.close()
         result = CommandResult(id, args, session.exit_code, stdout, stderr)
         if check:
             result.check_returncode()
@@ -252,18 +261,6 @@ class ContainerManager(base.Manager):
                     "The archive of %s from container %s is cut off or "
                     "damaged" % (src_path, id))
             tar.extractall(dest_dir, filter=_copy_from_filter)
-
-    def _exec_session(self, id, args):
-        """Start a command over a websocket; return its ExecSession."""
-        command = args
-        if not isinstance(command, str):
-            # The server splits the command with shlex.split, which undoes
-            # shlex.join exactly.
-            command = shlex.join(command)
-        # Instead of running when the REST API returns, the command begins
-        # execution when the websocket connects.
-        response = self.execute(id, command=command, run=False)
-        return k8s_exec.connect(response['proxy_url'])
 
     def _process_execute_tty(self, kwargs):
         tty_microversion = api_versions.APIVersion("1.42")

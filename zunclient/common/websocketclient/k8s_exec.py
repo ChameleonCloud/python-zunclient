@@ -10,132 +10,151 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-"""Read a command's output and exit code from a Kubernetes exec session."""
+"""Run a command in a container over a Kubernetes exec session."""
 
 import json
 
-from oslo_log import log as logging
 import websocket
-
-from zunclient.common.websocketclient import exceptions
+from oslo_log import log as logging
 
 LOG = logging.getLogger(__name__)
 
-V5_PROTOCOL = 'v5.channel.k8s.io'
+V5_PROTOCOL = "v5.channel.k8s.io"
 
-# The first byte of each message says which channel it is on. ERROR carries
-# the command's result as a Kubernetes Status in JSON, sent for success too.
+# The first byte of each message says which channel it is on.
+# ERROR carries a Kubernetes Status JSON object with success or error results.
+# Sending a channel number on CLOSE will close that channel. This is used to
+# close stdin.
+STDIN = 0
 STDOUT = 1
 STDERR = 2
 ERROR = 3
+RESIZE = 4
+CLOSE = 255
 
 
-class SessionError(exceptions.ContainerWebSocketException):
-    """The session ended without the command's exit code.
-
-    :ivar status: the Kubernetes Status, as a dict, if one arrived.
-    :ivar reason: how the connection ended, as text.
-    """
-
-    def __init__(self, status=None, reason=None):
-        self.status = status
-        self.reason = reason
-        if status:
-            message = ("Kubernetes couldn't run the command: %s"
-                       % status.get('message'))
-        else:
-            message = ("The exec session ended without the command's "
-                       "exit code (%s)" % reason)
-        super(SessionError, self).__init__(message=message)
+class SessionError(Exception):
+    pass
 
 
-def connect(url):
-    """Start an exec session at the URL that containers.execute returned."""
+def connect(url: str) -> ExecSession:
     ws = websocket.create_connection(url, subprotocols=[V5_PROTOCOL])
     return ExecSession(ws)
 
 
-class ExecSession(object):
-    """A command running in a container, read over a websocket."""
+class ExecSession:
+    """Session for a command running in a remote container via websocket.
 
-    def __init__(self, ws):
+    Exposes common methods to interact with the running command.
+    """
+
+    def __init__(self, ws: websocket.WebSocket):
+        # get websocket from url
         self._ws = ws
-        self.exit_code = None
+        self.exit_code = None  # exit code from remote command
+        self._k8s_status = None  # Parsed k8s command status
 
-    def read_all(self):
-        """Read to the end; return (stdout, stderr) and set exit_code.
+    def fileno(self):
+        return self._ws.fileno()
 
-        :raises SessionError: if the connection ended before the exit code
-            arrived.
-        """
-        out, err, status, ended = [], [], None, None
+    def _set_exit_code(self, ws_close_reason: str) -> None:
+        """Called when there is no more data to read. Set exit code or raise."""
+        self.exit_code = _exit_code(self._k8s_status)
+        if self.exit_code is None:
+            raise SessionError(self._k8s_status, ws_close_reason)
+
+    def read(self) -> tuple[bytes, bytes] | None:
+        """Returns one (channel, data) message from the websocket."""
+        if self.exit_code is not None:
+            return
+
         while True:
             try:
-                opcode, data = self._ws.recv_data()
+                opcode, msg = self._ws.recv_data()
             except (OSError, websocket.WebSocketException) as e:
-                # The connection was lost. If the exit code had already
-                # arrived, it is still the answer.
-                ended = repr(e)
-                break
+                close_reason = repr(e)
+                self._set_exit_code(close_reason)
+                return
+
             if opcode == websocket.ABNF.OPCODE_CLOSE:
-                ended = _close_reason(data)
-                break
-            if not data:
+                code, text = _parse_close_payload(msg)
+                close_reason = _close_reason(code, text)
+                self._set_exit_code(close_reason)
+                return
+
+            if len(msg) < 2:
+                # 0: empty frame
+                # 1: only channel byte, no payload
+                # 2: channel byte, 1+ bytes of payload
                 continue
-            channel, payload = data[0], data[1:]
-            if channel == STDOUT:
-                out.append(payload)
-            elif channel == STDERR:
-                err.append(payload)
+
+            channel, payload = msg[0], msg[1:]
+            if channel in (STDOUT, STDERR):
+                return channel, payload
             elif channel == ERROR:
-                status = _parse_status(payload)
-        self.exit_code = _exit_code(status)
-        if self.exit_code is None:
-            raise SessionError(status, ended)
-        return b''.join(out), b''.join(err)
-
-    def close(self):
-        """Close the session's websocket."""
-        try:
-            self._ws.close()
-        except (OSError, websocket.WebSocketException):
-            pass
+                # store the status dict for later
+                self._k8s_status = _parse_status(payload)
+                # important to keep draining the connection, there still
+                # might be in-flight messages on STDOUT or STDERR
+                continue
 
 
-def _close_reason(data):
-    """The close code and reason in a close message, as text."""
+# Websocket Protocol Helpers
+def _parse_close_payload(data: bytes) -> tuple[int | None, str | None]:
+    """Parse WebSocket OPCODE_CLOSE payload."""
+    status_code = None
+    status_text = None
+
     if len(data) < 2:
-        return "closed with no close code"
-    reason = "closed with code %d" % int.from_bytes(data[:2], 'big')
+        return status_code, status_text
+
+    # Per RFC6455 5.5.1
+    status_code = int.from_bytes(bytes=data[:2], byteorder="big", signed=False)
     if data[2:]:
-        reason += ": " + data[2:].decode('utf-8', 'replace')
-    return reason
+        status_text = data[2:].decode(encoding="utf-8", errors="replace")
+
+    return status_code, status_text
 
 
-def _parse_status(payload):
+def _close_reason(status_code: int | None, status_text: str | None) -> str:
+    if status_code is None:
+        return "closed with no close code"
+    elif status_text is None:
+        return f"closed with code {status_code}"
+    else:
+        return f"closed with code {status_code}: {status_text}"
+
+
+# Kubernetes Protocol Helpers
+def _parse_status(payload: bytes) -> dict | None:
+    """Parse ERROR channel bytes into Kubernetes Status dict"""
     try:
         status = json.loads(payload)
     except ValueError:
         status = None
+
     if not isinstance(status, dict):
-        LOG.warning("Ignoring an unreadable Kubernetes Status: %r", payload)
+        LOG.warning("Ignoring unreadable Kubernetes Status: %r", payload)
         return None
+
     return status
 
 
-def _exit_code(status):
-    """The exit code in a Kubernetes Status, or None if it has none."""
+def _exit_code(status: dict | None) -> int | None:
+    """Parse Kubernetes Status dict and return exit code."""
     if not status:
         return None
-    if status.get('status') == 'Success':
+    if status.get("status") == "Success":
         return 0
-    causes = (status.get('details') or {}).get('causes') or []
+    causes = (status.get("details") or {}).get("causes") or []
     for cause in causes:
-        if cause.get('reason') == 'ExitCode':
+        if cause.get("reason") == "ExitCode":
             try:
-                return int(cause.get('message'))
+                return int(cause.get("message"))
             except (TypeError, ValueError):
-                LOG.warning("Ignoring an unreadable exit code: %r",
-                            cause.get('message'))
+                LOG.warning(
+                    "Ignoring an unreadable exit code: %r",
+                    cause.get("message"),
+                )
                 return None
     return None
