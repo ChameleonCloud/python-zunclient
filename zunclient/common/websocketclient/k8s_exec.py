@@ -134,6 +134,18 @@ class ExecSession:
         ).encode(encoding="utf-8")
         self._send(RESIZE, payload)
 
+    def close(self) -> None:
+        try:
+            self._ws.close()
+        except (OSError, websocket.WebSocketException):
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
 
 # Websocket Protocol Helpers
 def _parse_close_payload(data: bytes) -> tuple[int | None, str | None]:
