@@ -98,6 +98,42 @@ class ExecSession:
                 # might be in-flight messages on STDOUT or STDERR
                 continue
 
+    def read_all(self) -> tuple[bytes, bytes]:
+        """Read until EOF."""
+        out = []
+        err = []
+        while True:
+            msg = self.read()
+            if not msg:
+                break
+
+            channel, data = msg
+            if channel == STDOUT:
+                out.append(data)
+            elif channel == STDERR:
+                err.append(data)
+
+        return b"".join(out), b"".join(err)
+
+    def _send(self, channel: int, payload: bytes) -> None:
+        self._ws.send_binary(bytes([channel]) + payload)
+
+    def write(self, data: bytes) -> None:
+        if data:
+            self._send(STDIN, data)
+
+    def close_stdin(self) -> None:
+        self._send(CLOSE, bytes([STDIN]))
+
+    def resize(self, width: int, height: int) -> None:
+        payload = json.dumps(
+            {
+                "Width": width,
+                "Height": height,
+            }
+        ).encode(encoding="utf-8")
+        self._send(RESIZE, payload)
+
 
 # Websocket Protocol Helpers
 def _parse_close_payload(data: bytes) -> tuple[int | None, str | None]:
