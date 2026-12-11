@@ -13,9 +13,13 @@
 """Run a command in a container over a Kubernetes exec session."""
 
 import json
+import select
+import ssl
 
 import websocket
 from oslo_log import log as logging
+
+from zunclient.common.websocketclient import exceptions
 
 LOG = logging.getLogger(__name__)
 
@@ -33,13 +37,30 @@ RESIZE = 4
 CLOSE = 255
 
 
-class SessionError(Exception):
-    pass
+class SessionError(exceptions.ContainerWebSocketException):
+    """The session ended without the command's exit code.
 
+    :ivar status: the Kubernetes Status dict, if one arrived.
+    :ivar reason: websocket opcode close reason, as text.
+    """
 
-def connect(url: str) -> ExecSession:
-    ws = websocket.create_connection(url, subprotocols=[V5_PROTOCOL])
-    return ExecSession(ws)
+    def __init__(
+        self,
+        status: dict | None = None,
+        reason: str | None = None,
+    ):
+        self.status = status
+        self.reason = reason
+        if status and status.get("message"):
+            cause = status["message"]
+        elif reason:
+            cause = reason
+        else:
+            cause = "unknown reason"
+
+        super().__init__(
+            message=f"The exec session ended without an exit code: {cause}"
+        )
 
 
 class ExecSession:
@@ -56,6 +77,29 @@ class ExecSession:
 
     def fileno(self):
         return self._ws.fileno()
+
+    def ready(self) -> bool:
+        """Are there bytes ready to be read, without blocking until more arrive"""
+
+        if self.exit_code is not None:
+            # Command has exited and we already read everything.
+            return False
+
+        sock = self._ws.sock
+        if sock is None:
+            # WebSocket has been closed.
+            return False
+
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            # TLS may hold decrypted bytes in memory, and these should be read
+            # even if the OS kernel socket buffer is empty. (Which is what
+            # select() tests for.)
+            return True
+
+        # Non-blocking check to see if OS kernel socket buffer has bytes ready
+        timeout = 0  # returns immediately
+        readable, _, _ = select.select([sock], [], [], timeout)
+        return bool(readable)
 
     def _set_exit_code(self, ws_close_reason: str) -> None:
         """Called when there is no more data to read. Set exit code or raise."""
@@ -145,6 +189,11 @@ class ExecSession:
 
     def __exit__(self, *exc_info) -> None:
         self.close()
+
+
+def connect(url: str) -> ExecSession:
+    ws = websocket.create_connection(url, subprotocols=[V5_PROTOCOL])
+    return ExecSession(ws)
 
 
 # Websocket Protocol Helpers
