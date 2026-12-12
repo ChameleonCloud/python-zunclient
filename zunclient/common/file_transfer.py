@@ -16,9 +16,39 @@ import tarfile
 
 
 def download_filter(member, dest_path):
-    # The 'tar' filter keeps symlinks that point outside dest_path, which a
-    # container's files often have, but only 'data' checks where a hard
-    # link points.
-    if member.islnk():
-        return tarfile.data_filter(member, dest_path)
-    return tarfile.tar_filter(member, dest_path)
+    """Extraction filter for archives downloaded from a container.
+
+    Python's tarfile calls an extractiojn filter on each archive member before
+    extracting it. This filter either returns the member, optionally modified,
+    or raises and stops extraction. (Any members previously extracted stay.)
+
+    Since 3.14, python's `tarfile.data_filter` prevents specially crafted
+    archives from changing files outside of `dest_path`. To prevent this, it
+    raises on  any archive member which:
+    - would be written outside of dest_path, though an absolute path, a path
+     containing '..', or through an existing symlink.
+    - is a hardlink or symlink to an absolute path or path outside of `dest_path`
+    - is a FIFO or device file.
+    It also modifies all members to:
+    - ignore file ownership
+    - remove removes `setuid` and group or other write permissions.
+
+    Because we are extracting files from a container, the default filter will
+    break some common cases. Container images very commonly contain symlinks:
+    - /etc/localtime -> /usr/share/zoneinfo/Etc/UTC
+    - /etc/alternatives/* -> /usr/bin/...
+    - venv/bin/python -> /usr/local/bin/python3
+
+    For this reason, we follow `docker cp`'s pattern and include the symlinks.
+    Malicious use is still prevented as extracting files that would write via
+    said symlink is still blocked.
+    """
+
+    if member.issym():
+        orig_linkname = member.linkname
+        # Bypass linkname filter only for symlinks, but run all other checks.
+        checked = tarfile.data_filter(member.replace(linkname="."), dest_path)
+        # return filtered symlink, but restore linkname
+        return checked.replace(linkname=orig_linkname)
+
+    return tarfile.data_filter(member, dest_path)
