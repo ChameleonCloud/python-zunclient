@@ -20,6 +20,7 @@ from urllib import parse
 
 from zunclient import api_versions
 from zunclient.common import base
+from zunclient.common import file_transfer
 from zunclient.common import utils
 from zunclient.common.websocketclient import k8s_exec
 from zunclient import exceptions
@@ -251,7 +252,7 @@ class ContainerManager(base.Manager):
                 raise tarfile.ReadError(
                     "The archive of %s from container %s is cut off or "
                     "damaged" % (src_path, id))
-            tar.extractall(dest_dir, filter=_copy_from_filter)
+            tar.extractall(dest_dir, filter=file_transfer.download_filter)
 
     def _exec_session(self, id, args):
         """Start a command over a websocket; return its ExecSession."""
@@ -356,12 +357,3 @@ class ContainerManager(base.Manager):
     def remove_security_group(self, id, security_group):
         return self._action(id, '/remove_security_group',
                             qparams={'name': security_group})
-
-
-def _copy_from_filter(member, dest_path):
-    # The 'tar' filter keeps symlinks that point outside dest_path, which a
-    # container's files often have, but only 'data' checks where a hard
-    # link points.
-    if member.islnk():
-        return tarfile.data_filter(member, dest_path)
-    return tarfile.tar_filter(member, dest_path)
