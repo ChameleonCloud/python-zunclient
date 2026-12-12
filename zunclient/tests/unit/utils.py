@@ -18,6 +18,7 @@ import datetime
 import io
 import os
 import sys
+import tarfile
 
 import fixtures
 import testtools
@@ -185,3 +186,75 @@ class FakeSession(object):
     def request(self, url, method, **kwargs):
         return FakeSessionResponse(self.headers, self.content,
                                    self.status_code)
+
+
+# Archives downloaded from a container, and checks on extracting them.
+
+def tar_archive(*members):
+    """Build a real tar archive, as bytes, from (TarInfo, data) pairs."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tar:
+        for info, data in members:
+            if data is not None:
+                info.size = len(data)
+                data = io.BytesIO(data)
+            tar.addfile(info, data)
+    return buf.getvalue()
+
+
+def member(name, data=None, **fields):
+    info = tarfile.TarInfo(name)
+    for key, value in fields.items():
+        setattr(info, key, value)
+    return info, data
+
+
+def symlink(name, target):
+    return member(name, type=tarfile.SYMTYPE, linkname=target)
+
+
+def hard_link(name, target):
+    return member(name, type=tarfile.LNKTYPE, linkname=target)
+
+
+class DownloadDir(fixtures.Fixture):
+    """An empty dest directory, next to a file that no download may change.
+
+    The tree is parent/dest/ and parent/outside.txt.
+    """
+
+    def _setUp(self):
+        self.parent = self.useFixture(fixtures.TempDir()).path
+        self.dest = os.path.join(self.parent, 'dest')
+        os.mkdir(self.dest)
+        self.outside = os.path.join(self.parent, 'outside.txt')
+        with open(self.outside, 'w') as f:
+            f.write('original')
+
+
+def assert_stops_safely(test, download_dir, download):
+    """download() stops with tarfile.FilterError; outside.txt is unchanged."""
+    try:
+        download()
+        stopped = False
+    except tarfile.FilterError:
+        stopped = True
+    with open(download_dir.outside) as f:
+        test.assertEqual('original', f.read(),
+                         'the archive changed a file outside dest')
+    test.assertTrue(stopped, 'the download should have stopped')
+
+
+def assert_applies_download_filter(test, download_dir, download):
+    """download(archive) extracts into download_dir.dest with download_filter.
+
+    The archive holds a symlink to an absolute path, which must be kept, then
+    a file that would land outside dest, which must stop the download.
+    Without download_filter, Python would either refuse the symlink or let
+    the write through, depending on its version.
+    """
+    archive = tar_archive(symlink('link', '/fake/absolute/target'),
+                          member('../outside.txt', b'PWNED'))
+    assert_stops_safely(test, download_dir, lambda: download(archive))
+    test.assertTrue(os.path.islink(os.path.join(download_dir.dest, 'link')),
+                    "the container's symlink was not kept")

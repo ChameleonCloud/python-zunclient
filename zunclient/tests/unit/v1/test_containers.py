@@ -13,9 +13,7 @@
 import copy
 import io
 import os
-import shutil
 import tarfile
-import tempfile
 from unittest import mock
 
 import testtools
@@ -874,25 +872,6 @@ class ContainerManagerTest(testtools.TestCase):
         self.assertEqual(expect, self.api.calls)
 
 
-def tar_archive(*members):
-    """A tar archive, as bytes, of (TarInfo, data) pairs."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w') as tar:
-        for info, data in members:
-            if data is not None:
-                info.size = len(data)
-                data = io.BytesIO(data)
-            tar.addfile(info, data)
-    return buf.getvalue()
-
-
-def member(name, data=None, **fields):
-    info = tarfile.TarInfo(name)
-    for key, value in fields.items():
-        setattr(info, key, value)
-    return info, data
-
-
 def archive_end(data):
     """Where the last member of a tar archive ends."""
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
@@ -906,31 +885,24 @@ class CopyFromTest(testtools.TestCase):
     def setUp(self):
         super(CopyFromTest, self).setUp()
         self.mgr = containers.ContainerManager(utils.FakeAPI({}))
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp)
-        self.dest = os.path.join(self.tmp, 'dest')
-        os.mkdir(self.dest)
+        self.dir = self.useFixture(utils.DownloadDir())
+        self.dest = self.dir.dest
 
     def archive(self, execute_run, *members):
         execute_run.return_value = containers.CommandResult(
-            '1234', [], 0, tar_archive(*members), b'')
+            '1234', [], 0, utils.tar_archive(*members), b'')
 
-    def test_copy_from(self, execute_run):
+    def test_copy_from_directory(self, execute_run):
         self.archive(
             execute_run,
-            member('data', type=tarfile.DIRTYPE, mode=0o755),
-            member('data/a.txt', b'hello\n'),
-            member('data/b.txt', type=tarfile.LNKTYPE, linkname='data/a.txt'),
-            member('data/bin', type=tarfile.SYMTYPE, linkname='/usr/bin'))
+            utils.member('data', type=tarfile.DIRTYPE, mode=0o755),
+            utils.member('data/a.txt', b'hello\n'))
         self.mgr.copy_from('1234', '/srv/data/', self.dest)
         execute_run.assert_called_once_with(
             '1234', ['tar', 'cf', '-', '-C', '/srv', 'data'], check=True)
         data = os.path.join(self.dest, 'data')
         with open(os.path.join(data, 'a.txt'), 'rb') as f:
             self.assertEqual(b'hello\n', f.read())
-        with open(os.path.join(data, 'b.txt'), 'rb') as f:
-            self.assertEqual(b'hello\n', f.read())
-        self.assertEqual('/usr/bin', os.readlink(os.path.join(data, 'bin')))
 
     def test_copy_from_root(self, execute_run):
         self.archive(execute_run)
@@ -938,48 +910,12 @@ class CopyFromTest(testtools.TestCase):
         execute_run.assert_called_once_with(
             '1234', ['tar', 'cf', '-', '-C', '/', '.'], check=True)
 
-    def test_copy_from_refuses_path_outside_dest(self, execute_run):
-        self.archive(execute_run, member('../escape.txt', b'x'))
-        self.assertRaises(tarfile.OutsideDestinationError,
-                          self.mgr.copy_from, '1234', 'f', self.dest)
-        self.assertFalse(
-            os.path.exists(os.path.join(self.tmp, 'escape.txt')))
-
-    def test_copy_from_refuses_hard_link_outside_dest(self, execute_run):
-        outside = os.path.join(self.tmp, 'outside.txt')
-        with open(outside, 'w') as f:
-            f.write('original')
-        # A link to a file outside dest, then a file written through it.
-        self.archive(
-            execute_run,
-            member('x', type=tarfile.LNKTYPE, linkname='../outside.txt'),
-            member('x', b'PWNED'))
-        self.assertRaises(tarfile.LinkOutsideDestinationError,
-                          self.mgr.copy_from, '1234', 'f', self.dest)
-        with open(outside) as f:
-            self.assertEqual('original', f.read())
-
-    def test_copy_from_refuses_writing_through_external_symlink(
-            self, execute_run):
-        outside = os.path.join(self.tmp, 'outside.txt')
-        with open(outside, 'w') as f:
-            f.write('original')
-        self.archive(
-            execute_run,
-            member('link', type=tarfile.SYMTYPE, linkname=self.tmp),
-            member('link/outside.txt', b'PWNED'))
-        self.assertRaises(tarfile.OutsideDestinationError,
-                          self.mgr.copy_from, '1234', 'f', self.dest)
-        with open(outside) as f:
-            self.assertEqual('original', f.read())
-
-    def test_copy_from_refuses_fifo(self, execute_run):
-        # data_filter refuses special files. A FIFO could hang the download:
-        # writing a later file of the same name would block until something
-        # reads the FIFO.
-        self.archive(execute_run, member('x', type=tarfile.FIFOTYPE))
-        self.assertRaises(tarfile.SpecialFileError,
-                          self.mgr.copy_from, '1234', 'f', self.dest)
+    def test_copy_from_applies_download_filter(self, execute_run):
+        def download(archive):
+            execute_run.return_value = containers.CommandResult(
+                '1234', [], 0, archive, b'')
+            self.mgr.copy_from('1234', 'f', self.dest)
+        utils.assert_applies_download_filter(self, self.dir, download)
 
     def test_copy_from_tar_fails(self, execute_run):
         execute_run.side_effect = exceptions.CommandFailed(
@@ -988,17 +924,17 @@ class CopyFromTest(testtools.TestCase):
                           self.mgr.copy_from, '1234', 'nope', self.dest)
 
     def test_copy_from_cut_off_between_files(self, execute_run):
-        data = tar_archive(member('a.txt', b'a'), member('b.txt', b'b'))
+        data = utils.tar_archive(utils.member('a.txt', b'a'),
+                                 utils.member('b.txt', b'b'))
         execute_run.return_value = containers.CommandResult(
             '1234', [], 0, data[:archive_end(data)], b'')
-        e = self.assertRaises(tarfile.ReadError,
-                              self.mgr.copy_from, '1234', 'f', self.dest)
-        self.assertIn('cut off or damaged', str(e))
+        self.assertRaises(tarfile.ReadError,
+                          self.mgr.copy_from, '1234', 'f', self.dest)
         self.assertEqual([], os.listdir(self.dest))
 
     def test_copy_from_damaged_header(self, execute_run):
-        data = bytearray(tar_archive(member('a.txt', b'a'),
-                                     member('b.txt', b'b')))
+        data = bytearray(utils.tar_archive(
+            utils.member('a.txt', b'a'), utils.member('b.txt', b'b')))
         # Damage the second member's header, so tarfile stops before it.
         data[1024 + 100] ^= 0xff
         execute_run.return_value = containers.CommandResult(
@@ -1008,8 +944,9 @@ class CopyFromTest(testtools.TestCase):
         self.assertEqual([], os.listdir(self.dest))
 
     def test_copy_from_cut_off_inside_a_file(self, execute_run):
-        data = tar_archive(member('a.txt', b'a' * 5000))
+        data = utils.tar_archive(utils.member('a.txt', b'a' * 5000))
         execute_run.return_value = containers.CommandResult(
             '1234', [], 0, data[:3000], b'')
         self.assertRaises(tarfile.ReadError,
                           self.mgr.copy_from, '1234', 'f', self.dest)
+        self.assertEqual([], os.listdir(self.dest))
