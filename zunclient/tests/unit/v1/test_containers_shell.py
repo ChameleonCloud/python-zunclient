@@ -15,6 +15,7 @@ from unittest import mock
 from zunclient.common.apiclient import exceptions as apiexec
 from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import exceptions
+from zunclient.tests.unit import utils
 from zunclient.tests.unit.v1 import shell_test_base
 from zunclient.v1 import containers_shell
 
@@ -245,3 +246,13 @@ class ShellTest(shell_test_base.TestCommandLineArgument):
         mock_show.assert_called_once_with('container')
         mock_run.assert_called_with(
             **_get_container_args(image='x', hostname='testhost'))
+
+    @mock.patch('zunclient.v1.containers.ContainerManager.get_archive')
+    def test_zun_container_cp_applies_download_filter(self, mock_get_archive):
+        download_dir = self.useFixture(utils.DownloadDir())
+
+        def download(archive):
+            mock_get_archive.return_value = {'data': archive}
+            self.shell('cp x:/f %s' % download_dir.dest)
+
+        utils.assert_applies_download_filter(self, download_dir, download)

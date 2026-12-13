@@ -252,7 +252,8 @@ class ContainerManager(base.Manager):
                 raise tarfile.ReadError(
                     "The archive of %s from container %s is cut off or "
                     "damaged" % (src_path, id))
-            tar.extractall(dest_dir, filter=file_transfer.download_filter)
+            tar.extractall(  # nosec B202
+                dest_dir, filter=file_transfer.download_filter)
 
     def _exec_session(self, id, args):
         """Start a command over a websocket; return its ExecSession."""
