@@ -100,6 +100,9 @@ class ExecSession(object):
             self._ws.close()
         except (OSError, websocket.WebSocketException):
             pass
+        finally:
+            # close() can return early if the peer closed first.
+            self._ws.shutdown()
 
 
 def _close_reason(data):
