@@ -215,7 +215,7 @@ class ContainerManager(base.Manager):
         :raises k8s_exec.SessionError: if the session ended without the
             command's exit code, including when the program doesn't exist.
         """
-        session = self._exec_session(id, args)
+        session = k8s_exec.connect(self._execute_url(id, args))
         try:
             stdout, stderr = session.read_all()
         finally:
@@ -253,17 +253,29 @@ class ContainerManager(base.Manager):
                     "damaged" % (src_path, id))
             tar.extractall(dest_dir, filter=_copy_from_filter)
 
-    def _exec_session(self, id, args):
-        """Start a command over a websocket; return its ExecSession."""
-        command = args
-        if not isinstance(command, str):
-            # The server splits the command with shlex.split, which undoes
-            # shlex.join exactly.
-            command = shlex.join(command)
-        # Instead of running when the REST API returns, the command begins
-        # execution when the websocket connects.
-        response = self.execute(id, command=command, run=False)
-        return k8s_exec.connect(response['proxy_url'])
+    def _execute_url(self, id, args, stdin=False, tty=False):
+        """Request a single-use URL for a command.
+
+        Zun starts the command when the WebSocket connects. Keep the URL
+        private. Quote argument lists so that the server can recover each
+        argument with shlex.split.
+        """
+        supports_tty_flag = self.api_version >= api_versions.APIVersion('1.42')
+
+        if not supports_tty_flag and stdin != tty:
+            raise exceptions.UnsupportedVersion(
+                "Independent stdin and tty require API version 1.42")
+
+        command = args if isinstance(args, str) else shlex.join(args)
+        options = {'command': command, 'run': False}
+
+        if stdin:
+            options['interactive'] = True
+
+        if supports_tty_flag and (stdin or tty):
+            options['tty'] = tty
+
+        return self.execute(id, **options)['proxy_url']
 
     def _process_execute_tty(self, kwargs):
         tty_microversion = api_versions.APIVersion("1.42")

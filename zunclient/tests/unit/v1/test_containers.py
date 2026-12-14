@@ -673,6 +673,25 @@ class ContainerManagerTest(testtools.TestCase):
         return '/v1/containers/%s/execute?%s' % (CONTAINER1['id'],
                                                  parse.urlencode(qparams))
 
+    def test_execute_url_independent_stdin_and_tty(self):
+        for stdin, tty in ((True, False), (False, True), (True, True)):
+            expected = {'command': "cat 'a b'", 'run': False}
+            if stdin:
+                expected['interactive'] = True
+            expected['tty'] = tty
+            url = self._execute_url(**expected)
+            reply = ({}, {'proxy_url': 'wss://p'})
+            api = utils.FakeAPI({url: {'POST': reply}})
+            mgr = containers.ContainerManager(api)
+            self.assertEqual('wss://p', mgr._execute_url(
+                CONTAINER1['id'], ['cat', 'a b'], stdin=stdin, tty=tty))
+
+    def test_execute_url_requires_142_for_pipes(self):
+        self.api.api_version = api_versions.APIVersion('1.41')
+        self.assertRaises(exceptions.UnsupportedVersion,
+                          self.mgr._execute_url, 'id', ['cat'], stdin=True)
+        self.assertEqual([], self.api.calls)
+
     def test_containers_execute_interactive_sends_tty_from_1_42(self):
         url = self._execute_url(command='sh', interactive=True, run=False,
                                 tty=True)
