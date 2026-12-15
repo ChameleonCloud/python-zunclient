@@ -18,6 +18,7 @@ import datetime
 import io
 import os
 import sys
+import tarfile
 
 import fixtures
 import testtools
@@ -185,3 +186,45 @@ class FakeSession(object):
     def request(self, url, method, **kwargs):
         return FakeSessionResponse(self.headers, self.content,
                                    self.status_code)
+
+
+def tar_archive(*members):
+    """Build a real tar archive, as bytes, from (TarInfo, data) pairs."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tar:
+        for info, data in members:
+            if data is not None:
+                info.size = len(data)
+                data = io.BytesIO(data)
+            tar.addfile(info, data)
+    return buf.getvalue()
+
+
+def member(name, data=None, **fields):
+    info = tarfile.TarInfo(name)
+    for key, value in fields.items():
+        setattr(info, key, value)
+    return info, data
+
+
+def symlink(name, target):
+    return member(name, type=tarfile.SYMTYPE, linkname=target)
+
+
+def hard_link(name, target):
+    return member(name, type=tarfile.LNKTYPE, linkname=target)
+
+
+class DownloadDir(fixtures.Fixture):
+    """An empty dest directory, next to a file that no download may change.
+
+    The tree is parent/dest/ and parent/outside.txt.
+    """
+
+    def _setUp(self):
+        self.parent = self.useFixture(fixtures.TempDir()).path
+        self.dest = os.path.join(self.parent, 'dest')
+        os.mkdir(self.dest)
+        self.outside = os.path.join(self.parent, 'outside.txt')
+        with open(self.outside, 'w') as f:
+            f.write('original')

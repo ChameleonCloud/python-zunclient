@@ -21,6 +21,7 @@ import time
 from osc_lib.command import command
 from osc_lib import utils
 
+from zunclient.common import file_transfer
 from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import exceptions
 from zunclient.common.websocketclient import websocketclient
@@ -1174,7 +1175,8 @@ class CopyContainer(command.Command):
             dest_path = parsed_args.destination
             tardata = io.BytesIO(res['data'])
             with closing(tarfile.open(fileobj=tardata)) as tar:
-                tar.extractall(dest_path)  # nosec
+                tar.extractall(  # nosec B202
+                    dest_path, filter=file_transfer.download_filter)
 
         elif ':' in parsed_args.destination:
             dest_parts = parsed_args.destination.split(':', 1)

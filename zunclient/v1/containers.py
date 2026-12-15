@@ -20,10 +20,10 @@ from urllib import parse
 
 from zunclient import api_versions
 from zunclient.common import base
+from zunclient.common import file_transfer
 from zunclient.common import utils
 from zunclient.common.websocketclient import k8s_exec
 from zunclient import exceptions
-
 
 CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'environment', 'workdir', 'labels', 'image_pull_policy',
@@ -35,7 +35,7 @@ CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'host', 'device_profiles', 'entrypoint']
 
 
-class CommandResult(object):
+class CommandResult:
     """A command that ran in a container and exited."""
 
     def __init__(self, container, args, returncode, stdout, stderr):
@@ -228,14 +228,19 @@ class ContainerManager(base.Manager):
     def copy_from(self, id, src_path, dest_dir):
         """Copy a file or directory from the container into dest_dir.
 
-        It runs tar in the container and holds the archive in memory.
+        Run tar in the container and hold the archive in memory before
+        extracting it locally.
+
+        Extraction uses Python's ``tarfile.data_filter`` policy, except that
+        symbolic links may point outside dest_dir.
 
         :raises CommandFailed: if tar in the container fails, for example
             because src_path doesn't exist.
-        :raises tarfile.FilterError: if a file would land outside dest_dir.
-            Files extracted before it stay.
-        :raises tarfile.ReadError: if the archive is incomplete. Nothing is
-            extracted then.
+        :raises tarfile.FilterError: if extraction would write outside
+            dest_dir or create a special file such as a device or FIFO.
+            Files already extracted are left in place.
+        :raises tarfile.ReadError: if the archive is incomplete. Nothing
+            is extracted in this case.
         """
         parent, name = posixpath.split(posixpath.normpath(src_path))
         result = self.execute_run(
@@ -251,7 +256,8 @@ class ContainerManager(base.Manager):
                 raise tarfile.ReadError(
                     "The archive of %s from container %s is cut off or "
                     "damaged" % (src_path, id))
-            tar.extractall(dest_dir, filter=_copy_from_filter)
+            tar.extractall(  # nosec B202
+                dest_dir, filter=file_transfer.download_filter)
 
     def _exec_session(self, id, args):
         """Start a command over a websocket; return its ExecSession."""
@@ -356,12 +362,3 @@ class ContainerManager(base.Manager):
     def remove_security_group(self, id, security_group):
         return self._action(id, '/remove_security_group',
                             qparams={'name': security_group})
-
-
-def _copy_from_filter(member, dest_path):
-    # The 'tar' filter keeps symlinks that point outside dest_path, which a
-    # container's files often have, but only 'data' checks where a hard
-    # link points.
-    if member.islnk():
-        return tarfile.data_filter(member, dest_path)
-    return tarfile.tar_filter(member, dest_path)

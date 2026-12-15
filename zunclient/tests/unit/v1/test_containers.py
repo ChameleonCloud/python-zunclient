@@ -26,6 +26,8 @@ from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import k8s_exec
 from zunclient import exceptions
 from zunclient.tests.unit import utils
+from zunclient.tests.unit.utils import member
+from zunclient.tests.unit.utils import tar_archive
 from zunclient.v1 import containers
 
 CONTAINER1 = {'id': '1234',
@@ -874,25 +876,6 @@ class ContainerManagerTest(testtools.TestCase):
         self.assertEqual(expect, self.api.calls)
 
 
-def tar_archive(*members):
-    """A tar archive, as bytes, of (TarInfo, data) pairs."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w') as tar:
-        for info, data in members:
-            if data is not None:
-                info.size = len(data)
-                data = io.BytesIO(data)
-            tar.addfile(info, data)
-    return buf.getvalue()
-
-
-def member(name, data=None, **fields):
-    info = tarfile.TarInfo(name)
-    for key, value in fields.items():
-        setattr(info, key, value)
-    return info, data
-
-
 def archive_end(data):
     """Where the last member of a tar archive ends."""
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
@@ -958,6 +941,28 @@ class CopyFromTest(testtools.TestCase):
                           self.mgr.copy_from, '1234', 'f', self.dest)
         with open(outside) as f:
             self.assertEqual('original', f.read())
+
+    def test_copy_from_refuses_writing_through_external_symlink(
+            self, execute_run):
+        outside = os.path.join(self.tmp, 'outside.txt')
+        with open(outside, 'w') as f:
+            f.write('original')
+        self.archive(
+            execute_run,
+            member('link', type=tarfile.SYMTYPE, linkname=self.tmp),
+            member('link/outside.txt', b'PWNED'))
+        self.assertRaises(tarfile.OutsideDestinationError,
+                          self.mgr.copy_from, '1234', 'f', self.dest)
+        with open(outside) as f:
+            self.assertEqual('original', f.read())
+
+    def test_copy_from_refuses_fifo(self, execute_run):
+        # If a later archive member has the same name as the FIFO,
+        # opening it for writing could block indefinitely waiting for
+        # a reader.
+        self.archive(execute_run, member('x', type=tarfile.FIFOTYPE))
+        self.assertRaises(tarfile.SpecialFileError,
+                          self.mgr.copy_from, '1234', 'f', self.dest)
 
     def test_copy_from_tar_fails(self, execute_run):
         execute_run.side_effect = exceptions.CommandFailed(

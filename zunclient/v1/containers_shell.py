@@ -23,6 +23,7 @@ import yaml
 from oslo_serialization import jsonutils
 
 from zunclient.common import cliutils as utils
+from zunclient.common import file_transfer
 from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import exceptions
 from zunclient.common.websocketclient import websocketclient
@@ -898,7 +899,8 @@ def do_cp(cs, args):
         dest_path = args.destination
         tardata = io.BytesIO(res['data'])
         with closing(tarfile.open(fileobj=tardata)) as tar:
-            tar.extractall(dest_path)  # nosec
+            tar.extractall(  # nosec B202
+                dest_path, filter=file_transfer.download_filter)
 
     elif ':' in args.destination:
         dest_parts = args.destination.split(':', 1)
