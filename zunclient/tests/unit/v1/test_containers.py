@@ -21,9 +21,9 @@ from unittest import mock
 import testtools
 from testtools import matchers
 from urllib import parse
+import websocket
 from zunclient import api_versions
 from zunclient.common import utils as zun_utils
-from zunclient.common.websocketclient import k8s_exec
 from zunclient import exceptions
 from zunclient.tests.unit import utils
 from zunclient.tests.unit.utils import member
@@ -663,11 +663,11 @@ class ContainerManagerTest(testtools.TestCase):
                                    check=True)
         self.assertEqual(0, result.returncode)
 
-    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    @mock.patch('websocket.create_connection')
     def test_containers_execute_run_closes_on_error(self, connect):
         session = connect.return_value
-        session.read_all.side_effect = k8s_exec.SessionError()
-        self.assertRaises(k8s_exec.SessionError, self.mgr.execute_run,
+        session.recv_data.return_value = (websocket.ABNF.OPCODE_CLOSE, b'')
+        self.assertRaises(exceptions.SessionError, self.mgr.execute_run,
                           CONTAINER1['id'], CONTAINER1['command'])
         session.close.assert_called_once_with()
 

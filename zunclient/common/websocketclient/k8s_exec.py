@@ -17,7 +17,7 @@ import json
 from oslo_log import log as logging
 import websocket
 
-from zunclient.common.websocketclient import exceptions
+from zunclient import exceptions
 
 LOG = logging.getLogger(__name__)
 
@@ -28,25 +28,6 @@ V5_PROTOCOL = 'v5.channel.k8s.io'
 STDOUT = 1
 STDERR = 2
 ERROR = 3
-
-
-class SessionError(exceptions.ContainerWebSocketException):
-    """The session ended without the command's exit code.
-
-    :ivar status: the Kubernetes Status, as a dict, if one arrived.
-    :ivar reason: how the connection ended, as text.
-    """
-
-    def __init__(self, status=None, reason=None):
-        self.status = status
-        self.reason = reason
-        if status:
-            message = ("Kubernetes couldn't run the command: %s"
-                       % status.get('message'))
-        else:
-            message = ("The exec session ended without the command's "
-                       "exit code (%s)" % reason)
-        super(SessionError, self).__init__(message=message)
 
 
 def connect(url):
@@ -65,8 +46,8 @@ class ExecSession(object):
     def read_all(self):
         """Read to the end; return (stdout, stderr) and set exit_code.
 
-        :raises SessionError: if the connection ended before the exit code
-            arrived.
+        :raises exceptions.SessionError: If the session ends without an
+            exit code.
         """
         out, err, status, ended = [], [], None, None
         while True:
@@ -91,7 +72,7 @@ class ExecSession(object):
                 status = _parse_status(payload)
         self.exit_code = _exit_code(status)
         if self.exit_code is None:
-            raise SessionError(status, ended)
+            raise exceptions.SessionError(status, ended)
         return b''.join(out), b''.join(err)
 
     def close(self):

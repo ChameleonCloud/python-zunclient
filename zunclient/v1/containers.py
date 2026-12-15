@@ -212,8 +212,8 @@ class ContainerManager(base.Manager):
         :param args: a list of arguments, or a command line (no shell).
         :param check: if True, raise CommandFailed on a nonzero exit code.
         :returns: a CommandResult, with stdout and stderr as bytes.
-        :raises k8s_exec.SessionError: if the session ended without the
-            command's exit code, including when the program doesn't exist.
+        :raises zunclient.exceptions.SessionError: If the session ends
+            without an exit code, including when the program doesn't exist.
         """
         session = self._exec_session(id, args)
         try:
