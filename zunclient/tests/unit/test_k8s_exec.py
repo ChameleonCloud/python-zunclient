@@ -10,6 +10,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import socket
 from unittest import mock
 
 import testtools
@@ -44,16 +45,12 @@ class FakeWebSocket(object):
 
     def __init__(self, messages):
         self.messages = list(messages)
-        self.closed = False
 
     def recv_data(self):
         message = self.messages.pop(0)
         if isinstance(message, Exception):
             raise message
         return message
-
-    def close(self):
-        self.closed = True
 
 
 class ConnectTest(testtools.TestCase):
@@ -120,7 +117,23 @@ class ExecSessionTest(testtools.TestCase):
         e = self.assertRaises(k8s_exec.SessionError, session.read_all)
         self.assertIsNone(e.status)
 
-    def test_close(self):
-        ws = FakeWebSocket([])
+    def test_session_calls_websocket_close(self):
+        ws = mock.Mock()
+
         k8s_exec.ExecSession(ws).close()
-        self.assertTrue(ws.closed)
+
+        ws.close.assert_called_once_with()
+
+    def test_close_releases_socket_when_server_closes_first(self):
+        ws = websocket.WebSocket()
+        with socket.socket() as sock:
+            ws.sock = sock
+
+            # The server has closed the WebSocket, but our socket
+            # is still open.
+            ws.connected = False
+
+            k8s_exec.ExecSession(ws).close()
+
+            self.assertEqual(-1, sock.fileno(),
+                             "The local socket is still open")

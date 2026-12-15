@@ -100,6 +100,10 @@ class ExecSession(object):
             self._ws.close()
         except (OSError, websocket.WebSocketException):
             pass
+        finally:
+            # If the server closes the WebSocket first, close() can
+            # leave the local socket open.
+            self._ws.shutdown()
 
 
 def _close_reason(data):
