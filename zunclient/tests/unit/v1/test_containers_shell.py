@@ -10,11 +10,14 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import os
+import tarfile
 from unittest import mock
 
 from zunclient.common.apiclient import exceptions as apiexec
 from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import exceptions
+from zunclient.tests.unit import utils
 from zunclient.tests.unit.v1 import shell_test_base
 from zunclient.v1 import containers_shell
 
@@ -245,3 +248,18 @@ class ShellTest(shell_test_base.TestCommandLineArgument):
         mock_show.assert_called_once_with('container')
         mock_run.assert_called_with(
             **_get_container_args(image='x', hostname='testhost'))
+
+    @mock.patch('zunclient.v1.containers.ContainerManager.get_archive')
+    def test_zun_container_cp_applies_download_filter(self, mock_get_archive):
+        download_dir = self.useFixture(utils.DownloadDir())
+        archive = utils.tar_archive(
+            utils.symlink('link', '/fake/absolute/target'),
+            utils.member('../outside.txt', b'PWNED'))
+        mock_get_archive.return_value = {'data': archive}
+
+        self.assertRaises(tarfile.OutsideDestinationError,
+                          self.shell, 'cp x:/f %s' % download_dir.dest)
+        link = os.path.join(download_dir.dest, 'link')
+        self.assertEqual('/fake/absolute/target', os.readlink(link))
+        with open(download_dir.outside) as f:
+            self.assertEqual('original', f.read())

@@ -18,9 +18,12 @@ import shlex
 import tarfile
 from urllib import parse
 
-from zunclient import api_versions, exceptions
-from zunclient.common import base, utils
+from zunclient import api_versions
+from zunclient.common import base
+from zunclient.common import file_transfer
+from zunclient.common import utils
 from zunclient.common.websocketclient import k8s_exec
+from zunclient import exceptions
 
 CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'environment', 'workdir', 'labels', 'image_pull_policy',
@@ -253,7 +256,8 @@ class ContainerManager(base.Manager):
                 raise tarfile.ReadError(
                     "The archive of %s from container %s is cut off or "
                     "damaged" % (src_path, id))
-            tar.extractall(dest_dir, filter=_copy_from_filter)
+            tar.extractall(  # nosec B202
+                dest_dir, filter=file_transfer.download_filter)
 
     def _exec_session(self, id, args):
         """Start a command over a websocket; return its ExecSession."""
@@ -358,19 +362,3 @@ class ContainerManager(base.Manager):
     def remove_security_group(self, id, security_group):
         return self._action(id, '/remove_security_group',
                             qparams={'name': security_group})
-
-
-def _copy_from_filter(member, dest_path):
-    if member.issym():
-        # Container images often contain symlinks to absolute paths,
-        # such as /etc/localtime -> /usr/share/zoneinfo/Etc/UTC.
-        # data_filter would reject these. Substitute "." so it checks
-        # where the link will be created, then restore the original
-        # target. This is still safe because the the destination of each
-        # subsequent archive member is checked before extraction, preventing
-        # any which would would write through this link.
-        orig_linkname = member.linkname
-        checked = tarfile.data_filter(member.replace(linkname="."), dest_path)
-        return checked.replace(linkname=orig_linkname)
-
-    return tarfile.data_filter(member, dest_path)

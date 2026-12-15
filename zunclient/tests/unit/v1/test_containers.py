@@ -26,6 +26,8 @@ from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import k8s_exec
 from zunclient import exceptions
 from zunclient.tests.unit import utils
+from zunclient.tests.unit.utils import member
+from zunclient.tests.unit.utils import tar_archive
 from zunclient.v1 import containers
 
 CONTAINER1 = {'id': '1234',
@@ -872,25 +874,6 @@ class ContainerManagerTest(testtools.TestCase):
              {'Content-Length': '0'}, None)
         ]
         self.assertEqual(expect, self.api.calls)
-
-
-def tar_archive(*members):
-    """A tar archive, as bytes, of (TarInfo, data) pairs."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w') as tar:
-        for info, data in members:
-            if data is not None:
-                info.size = len(data)
-                data = io.BytesIO(data)
-            tar.addfile(info, data)
-    return buf.getvalue()
-
-
-def member(name, data=None, **fields):
-    info = tarfile.TarInfo(name)
-    for key, value in fields.items():
-        setattr(info, key, value)
-    return info, data
 
 
 def archive_end(data):
