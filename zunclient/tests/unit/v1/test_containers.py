@@ -261,6 +261,15 @@ fake_responses = {
             {'proxy_url': 'ws://proxy.example:6784/?token=t'},
         ),
     },
+    '/v1/containers/%s/execute?%s'
+    % (CONTAINER1['id'], parse.urlencode({'command': 'generate-results',
+                                          'run': False})):
+    {
+        'POST': (
+            {},
+            {'proxy_url': 'ws://proxy.example:6784/?token=t'},
+        ),
+    },
     '/v1/containers/%s/kill?%s' % (CONTAINER1['id'],
                                    parse.urlencode({'signal': signal})):
     {
@@ -670,6 +679,36 @@ class ContainerManagerTest(testtools.TestCase):
         self.assertRaises(exceptions.SessionError, self.mgr.execute_run,
                           CONTAINER1['id'], CONTAINER1['command'])
         session.close.assert_called_once_with()
+
+    @mock.patch('websocket.create_connection')
+    def test_execute_stream_writes_stdout_to_file(self, connect):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, 'output.txt')
+
+        binary = websocket.ABNF.OPCODE_BINARY
+        first_line = (binary, b'\x01first\n')
+        second_line = (binary, b'\x01second\n')
+        success = (binary, b'\x03{"status":"Success"}')
+        close = (websocket.ABNF.OPCODE_CLOSE, b'')
+
+        def messages():
+            yield first_line
+            with open(path, 'rb') as results:
+                self.assertEqual(b'first\n', results.read())
+            yield second_line
+            yield success
+            yield close
+
+        connect.return_value.recv_data.side_effect = messages()
+        with open(path, 'wb') as output:
+            code = self.mgr.execute_stream(
+                CONTAINER1['id'], ['generate-results'], stdout=output)
+            self.assertFalse(output.closed)
+
+        self.assertEqual(0, code)
+        with open(path, 'rb') as results:
+            self.assertEqual(b'first\nsecond\n', results.read())
 
     def _execute_url(self, **qparams):
         return '/v1/containers/%s/execute?%s' % (CONTAINER1['id'],

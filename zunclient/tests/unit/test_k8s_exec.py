@@ -80,6 +80,24 @@ class ExecSessionTest(testtools.TestCase):
         self.assertEqual((b'', b''), session.read_all())
         self.assertEqual(0, session.exit_code)
 
+    def test_status_split_across_two_messages(self):
+        ws = FakeWebSocket([
+            (BINARY, b'\x03{"status":'),
+            (BINARY, b'\x03"Success"}'),
+            CLOSE,
+        ])
+        session = k8s_exec.ExecSession(ws)
+
+        self.assertEqual(0, session.stream())
+
+    def test_short_local_write_fails_even_if_command_succeeded(self):
+        ws = FakeWebSocket([SUCCESS, OUT, CLOSE])
+        session = k8s_exec.ExecSession(ws)
+        out = mock.Mock()
+        out.write.return_value = 1
+
+        self.assertRaises(OSError, session.stream, stdout=out)
+
     def test_close_without_status_raises(self):
         session = k8s_exec.ExecSession(FakeWebSocket([OUT, CLOSE]))
         e = self.assertRaises(exceptions.SessionError, session.read_all)
