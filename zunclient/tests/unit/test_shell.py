@@ -228,6 +228,19 @@ class ShellTest(utils.TestCase):
         else:
             self.fail('CommandError not raised')
 
+    @mock.patch('sys.argv', ['zun', 'exec', 'my-container',
+                             'sh', '-c', 'exit 3'])
+    @mock.patch('sys.stdout', io.StringIO())
+    @mock.patch('zunclient.client.Client')
+    def test_exec_returns_remote_exit_code(self, mock_client):
+        self.make_env()
+        mock_client.return_value.containers.execute.return_value = {
+            'output': '', 'exit_code': 3}
+
+        result = zunclient.shell.main()
+
+        self.assertEqual(3, result)
+
     @mock.patch('sys.argv', ['zun'])
     @mock.patch('sys.stdout', io.StringIO())
     @mock.patch('sys.stderr', io.StringIO())
