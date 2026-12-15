@@ -697,12 +697,14 @@ class OpenStackZunShell(object):
                                 key=os_key,
                                 **kwargs)
 
-        args.func(self.cs, args)
+        result = args.func(self.cs, args)
 
         if profiler and args.profile:
             trace_id = profiler.get().get_base_id()
             print("To display trace use the command:\n\n"
                   "  osprofiler trace show --html %s " % trace_id)
+
+        return result
 
     def _dump_timings(self, timings):
         class Tyme(object):
