@@ -959,6 +959,28 @@ class CopyFromTest(testtools.TestCase):
         with open(outside) as f:
             self.assertEqual('original', f.read())
 
+    def test_copy_from_refuses_writing_through_external_symlink(
+            self, execute_run):
+        outside = os.path.join(self.tmp, 'outside.txt')
+        with open(outside, 'w') as f:
+            f.write('original')
+        self.archive(
+            execute_run,
+            member('link', type=tarfile.SYMTYPE, linkname=self.tmp),
+            member('link/outside.txt', b'PWNED'))
+        self.assertRaises(tarfile.OutsideDestinationError,
+                          self.mgr.copy_from, '1234', 'f', self.dest)
+        with open(outside) as f:
+            self.assertEqual('original', f.read())
+
+    def test_copy_from_refuses_fifo(self, execute_run):
+        # If a later archive member has the same name as the FIFO,
+        # opening it for writing could block indefinitely waiting for
+        # a reader.
+        self.archive(execute_run, member('x', type=tarfile.FIFOTYPE))
+        self.assertRaises(tarfile.SpecialFileError,
+                          self.mgr.copy_from, '1234', 'f', self.dest)
+
     def test_copy_from_tar_fails(self, execute_run):
         execute_run.side_effect = exceptions.CommandFailed(
             '1234', [], 2, b'', b'tar: nope: No such file or directory\n')

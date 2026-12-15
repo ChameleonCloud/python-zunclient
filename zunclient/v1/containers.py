@@ -18,12 +18,9 @@ import shlex
 import tarfile
 from urllib import parse
 
-from zunclient import api_versions
-from zunclient.common import base
-from zunclient.common import utils
+from zunclient import api_versions, exceptions
+from zunclient.common import base, utils
 from zunclient.common.websocketclient import k8s_exec
-from zunclient import exceptions
-
 
 CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'environment', 'workdir', 'labels', 'image_pull_policy',
@@ -35,7 +32,7 @@ CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
                        'host', 'device_profiles', 'entrypoint']
 
 
-class CommandResult(object):
+class CommandResult:
     """A command that ran in a container and exited."""
 
     def __init__(self, container, args, returncode, stdout, stderr):
@@ -228,14 +225,19 @@ class ContainerManager(base.Manager):
     def copy_from(self, id, src_path, dest_dir):
         """Copy a file or directory from the container into dest_dir.
 
-        It runs tar in the container and holds the archive in memory.
+        Run tar in the container and hold the archive in memory before
+        extracting it locally.
+
+        Extraction uses Python's ``tarfile.data_filter`` policy, except that
+        symbolic links may point outside dest_dir.
 
         :raises CommandFailed: if tar in the container fails, for example
             because src_path doesn't exist.
-        :raises tarfile.FilterError: if a file would land outside dest_dir.
-            Files extracted before it stay.
-        :raises tarfile.ReadError: if the archive is incomplete. Nothing is
-            extracted then.
+        :raises tarfile.FilterError: if extraction would write outside
+            dest_dir or create a special file such as a device or FIFO.
+            Files already extracted are left in place.
+        :raises tarfile.ReadError: if the archive is incomplete. Nothing
+            is extracted in this case.
         """
         parent, name = posixpath.split(posixpath.normpath(src_path))
         result = self.execute_run(
@@ -359,9 +361,16 @@ class ContainerManager(base.Manager):
 
 
 def _copy_from_filter(member, dest_path):
-    # The 'tar' filter keeps symlinks that point outside dest_path, which a
-    # container's files often have, but only 'data' checks where a hard
-    # link points.
-    if member.islnk():
-        return tarfile.data_filter(member, dest_path)
-    return tarfile.tar_filter(member, dest_path)
+    if member.issym():
+        # Container images often contain symlinks to absolute paths,
+        # such as /etc/localtime -> /usr/share/zoneinfo/Etc/UTC.
+        # data_filter would reject these. Substitute "." so it checks
+        # where the link will be created, then restore the original
+        # target. This is still safe because the the destination of each
+        # subsequent archive member is checked before extraction, preventing
+        # any which would would write through this link.
+        orig_linkname = member.linkname
+        checked = tarfile.data_filter(member.replace(linkname="."), dest_path)
+        return checked.replace(linkname=orig_linkname)
+
+    return tarfile.data_filter(member, dest_path)
