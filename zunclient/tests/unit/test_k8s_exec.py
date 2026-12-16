@@ -150,6 +150,32 @@ class ExecSessionTest(testtools.TestCase):
         self.assertIs(error, raised)
         self.assertTrue(aborted.is_set(), 'The receiver was left waiting')
 
+    def test_output_error_interrupts_a_blocked_stdin_write(self):
+        sending = threading.Event()
+        interrupted = threading.Event()
+        ws = mock.Mock()
+        ws.sock.shutdown.side_effect = lambda how: interrupted.set()
+
+        def send(data):
+            sending.set()
+            self.assertTrue(interrupted.wait(2), 'Still sending stdin')
+            raise BrokenPipeError()
+
+        def receive():
+            self.assertTrue(sending.wait(2), 'No stdin write started')
+            return OUT
+
+        ws.send_binary.side_effect = send
+        ws.recv_data.side_effect = receive
+        output = mock.Mock()
+        error = OSError('No space left on device')
+        output.write.side_effect = error
+
+        session = k8s_exec.ExecSession(ws)
+        raised = self.assertRaises(OSError, session.stream,
+                                   stdin=io.BytesIO(b'input'), stdout=output)
+        self.assertIs(error, raised)
+
     def test_status_split_across_two_messages(self):
         ws = FakeWebSocket([
             (BINARY, b'\x03{"status":'),
