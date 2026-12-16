@@ -50,3 +50,26 @@ Then call methods on its managers::
 
     >>> zun.containers.run(name="my-container", image='nginx')
     <Container {...}>
+
+Stream command output
+---------------------
+
+Use ``execute_stream()`` to write stdout and stderr to binary streams
+without keeping the entire result in memory. This script saves a directory
+listing from a running Kubernetes-backed container to a file and displays
+errors on the terminal::
+
+    >>> import sys
+    >>> with open("listing.txt", "wb") as output:
+    ...     code = zun.containers.execute_stream(
+    ...         "my-container", ["ls", "-lR", "/var"],
+    ...         stdout=output, stderr=sys.stderr.buffer)
+
+The call blocks until the session ends and returns the command's exit
+code. The client flushes each write as output arrives and leaves your
+streams open. If you omit ``stdout`` or ``stderr``, the client discards
+that output.
+
+If a write fails, the file may contain only part of the output. If the
+connection closes without an exit code, ``execute_stream()`` raises
+``zunclient.exceptions.SessionError``. The command may already have run.

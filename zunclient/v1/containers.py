@@ -212,8 +212,8 @@ class ContainerManager(base.Manager):
         :param args: a list of arguments, or a command line (no shell).
         :param check: if True, raise CommandFailed on a nonzero exit code.
         :returns: a CommandResult, with stdout and stderr as bytes.
-        :raises k8s_exec.SessionError: if the session ended without the
-            command's exit code, including when the program doesn't exist.
+        :raises zunclient.exceptions.SessionError: If the session ends
+            without an exit code, including when the program doesn't exist.
         """
         session = self._exec_session(id, args)
         try:
@@ -224,6 +224,28 @@ class ContainerManager(base.Manager):
         if check:
             result.check_returncode()
         return result
+
+    def execute_stream(self, id, args, *, stdout=None, stderr=None):
+        """Run a command and write its output as it arrives.
+
+        Pass open binary files for stdout, stderr or both. The client
+        discards any output you omit and leaves your files open. It
+        flushes each write before reading more output or the exit code.
+
+        :param id: Container name or ID.
+        :param args: Arguments or command string, as in :meth:`execute_run`.
+        :param stdout: File for standard output.
+        :param stderr: File for standard error.
+        :returns: The command's integer exit code.
+        :raises OSError: If a file accepts only part of a write.
+        :raises zunclient.exceptions.SessionError: If the session ends
+            without an exit code.
+        """
+        session = self._exec_session(id, args)
+        try:
+            return session.stream(stdout=stdout, stderr=stderr)
+        finally:
+            session.close()
 
     def copy_from(self, id, src_path, dest_dir):
         """Copy a file or directory from the container into dest_dir.

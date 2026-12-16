@@ -12,12 +12,13 @@
 
 """Read a command's output and exit code from a Kubernetes exec session."""
 
+import io
 import json
 
 from oslo_log import log as logging
 import websocket
 
-from zunclient.common.websocketclient import exceptions
+from zunclient import exceptions
 
 LOG = logging.getLogger(__name__)
 
@@ -28,25 +29,6 @@ V5_PROTOCOL = 'v5.channel.k8s.io'
 STDOUT = 1
 STDERR = 2
 ERROR = 3
-
-
-class SessionError(exceptions.ContainerWebSocketException):
-    """The session ended without the command's exit code.
-
-    :ivar status: the Kubernetes Status, as a dict, if one arrived.
-    :ivar reason: how the connection ended, as text.
-    """
-
-    def __init__(self, status=None, reason=None):
-        self.status = status
-        self.reason = reason
-        if status:
-            message = ("Kubernetes couldn't run the command: %s"
-                       % status.get('message'))
-        else:
-            message = ("The exec session ended without the command's "
-                       "exit code (%s)" % reason)
-        super(SessionError, self).__init__(message=message)
 
 
 def connect(url):
@@ -65,10 +47,20 @@ class ExecSession(object):
     def read_all(self):
         """Read to the end; return (stdout, stderr) and set exit_code.
 
-        :raises SessionError: if the connection ended before the exit code
-            arrived.
+        :raises exceptions.SessionError: If the session ends without an
+            exit code.
         """
-        out, err, status, ended = [], [], None, None
+        out, err = io.BytesIO(), io.BytesIO()
+        self.stream(stdout=out, stderr=err)
+        return out.getvalue(), err.getvalue()
+
+    def stream(self, *, stdout=None, stderr=None):
+        """Write stdout and stderr as they arrive, then return the exit code.
+
+        Discard stdout or stderr if the caller didn't supply a file for it.
+        """
+        outputs = {STDOUT: stdout, STDERR: stderr}
+        status_bytes = bytearray()
         while True:
             try:
                 opcode, data = self._ws.recv_data()
@@ -83,16 +75,21 @@ class ExecSession(object):
             if not data:
                 continue
             channel, payload = data[0], data[1:]
-            if channel == STDOUT:
-                out.append(payload)
-            elif channel == STDERR:
-                err.append(payload)
-            elif channel == ERROR:
-                status = _parse_status(payload)
+            if channel == ERROR:
+                # A single JSON status can span several messages.
+                status_bytes.extend(payload)
+                continue
+            output = outputs.get(channel)
+            if output is not None and payload:
+                if output.write(payload) != len(payload):
+                    raise OSError("Incomplete write to local output")
+                output.flush()
+
+        status = _parse_status(status_bytes) if status_bytes else None
         self.exit_code = _exit_code(status)
         if self.exit_code is None:
-            raise SessionError(status, ended)
-        return b''.join(out), b''.join(err)
+            raise exceptions.SessionError(status, ended)
+        return self.exit_code
 
     def close(self):
         """Close the session's websocket."""

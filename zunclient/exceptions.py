@@ -13,6 +13,7 @@
 
 from zunclient.common.apiclient import exceptions
 from zunclient.common.apiclient.exceptions import *  # noqa
+from zunclient.common.websocketclient import exceptions as ws_exc
 
 
 # NOTE(akurilin): This alias is left here since v.0.1.3 to support backwards
@@ -87,3 +88,26 @@ class CommandFailed(exceptions.ClientException):
         super(CommandFailed, self).__init__(
             "Command %r in container %s returned non-zero exit status %d"
             % (cmd, container, returncode))
+
+
+class SessionError(ws_exc.ContainerWebSocketException):
+    """The client could not determine the command's exit code.
+
+    Kubernetes may have been unable to start the program. The connection
+    may also have closed after the command ran but before the result
+    arrived. Check what the command did before running it again.
+
+    :ivar status: Kubernetes status dictionary, if one arrived.
+    :ivar reason: How the connection ended, as text.
+    """
+
+    def __init__(self, status=None, reason=None):
+        self.status = status
+        self.reason = reason
+        if status:
+            message = ("Kubernetes couldn't run the command: %s"
+                       % status.get('message'))
+        else:
+            message = ("The exec session ended without the command's "
+                       "exit code (%s)" % reason)
+        super(SessionError, self).__init__(message=message)

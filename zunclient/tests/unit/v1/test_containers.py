@@ -21,9 +21,9 @@ from unittest import mock
 import testtools
 from testtools import matchers
 from urllib import parse
+import websocket
 from zunclient import api_versions
 from zunclient.common import utils as zun_utils
-from zunclient.common.websocketclient import k8s_exec
 from zunclient import exceptions
 from zunclient.tests.unit import utils
 from zunclient.tests.unit.utils import member
@@ -254,6 +254,15 @@ fake_responses = {
     },
     '/v1/containers/%s/execute?%s'
     % (CONTAINER1['id'], parse.urlencode({'command': "sh -c 'echo hello'",
+                                          'run': False})):
+    {
+        'POST': (
+            {},
+            {'proxy_url': 'ws://proxy.example:6784/?token=t'},
+        ),
+    },
+    '/v1/containers/%s/execute?%s'
+    % (CONTAINER1['id'], parse.urlencode({'command': 'generate-results',
                                           'run': False})):
     {
         'POST': (
@@ -663,13 +672,43 @@ class ContainerManagerTest(testtools.TestCase):
                                    check=True)
         self.assertEqual(0, result.returncode)
 
-    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    @mock.patch('websocket.create_connection')
     def test_containers_execute_run_closes_on_error(self, connect):
         session = connect.return_value
-        session.read_all.side_effect = k8s_exec.SessionError()
-        self.assertRaises(k8s_exec.SessionError, self.mgr.execute_run,
+        session.recv_data.return_value = (websocket.ABNF.OPCODE_CLOSE, b'')
+        self.assertRaises(exceptions.SessionError, self.mgr.execute_run,
                           CONTAINER1['id'], CONTAINER1['command'])
         session.close.assert_called_once_with()
+
+    @mock.patch('websocket.create_connection')
+    def test_execute_stream_writes_stdout_to_file(self, connect):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, 'output.txt')
+
+        binary = websocket.ABNF.OPCODE_BINARY
+        first_line = (binary, b'\x01first\n')
+        second_line = (binary, b'\x01second\n')
+        success = (binary, b'\x03{"status":"Success"}')
+        close = (websocket.ABNF.OPCODE_CLOSE, b'')
+
+        def messages():
+            yield first_line
+            with open(path, 'rb') as results:
+                self.assertEqual(b'first\n', results.read())
+            yield second_line
+            yield success
+            yield close
+
+        connect.return_value.recv_data.side_effect = messages()
+        with open(path, 'wb') as output:
+            code = self.mgr.execute_stream(
+                CONTAINER1['id'], ['generate-results'], stdout=output)
+            self.assertFalse(output.closed)
+
+        self.assertEqual(0, code)
+        with open(path, 'rb') as results:
+            self.assertEqual(b'first\nsecond\n', results.read())
 
     def _execute_url(self, **qparams):
         return '/v1/containers/%s/execute?%s' % (CONTAINER1['id'],
