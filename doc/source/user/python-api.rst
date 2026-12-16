@@ -111,8 +111,8 @@ on a local stream. The call waits for that operation to finish.
 Pipe a file into a command
 --------------------------
 
-Passing ``stdin`` to ``execute_run()`` or ``execute_stream()`` requires Zun API
-1.42 or later. On earlier versions, the client raises
+Passing ``stdin`` without a terminal to ``execute_run()`` or ``execute_stream()``
+requires API 1.42 or later. On earlier versions, the client raises
 ``zunclient.exceptions.UnsupportedVersion`` before starting the command.
 
 Open the input file in binary mode. This example runs ``wc -c`` in the
@@ -127,6 +127,32 @@ container to count the bytes in a local file::
 When the client reaches the end of the local file, it closes the
 command's stdin. ``wc`` can then print the byte count. The client
 keeps reading to get the output and exit code.
+
+Request a terminal
+------------------
+
+Use ``tty=True`` for programs that expect a terminal. A terminal combines
+standard output and standard error. Pass ``stdout`` to see both.
+
+For example, ``ls`` can display file names in columns when it writes to
+a terminal. Requesting a terminal without passing ``stdin``
+requires Zun API 1.42 or later::
+
+    >>> import sys
+    >>> code = zun.containers.execute_stream(
+    ...     "my-container", ["ls", "/usr/bin"], tty=True,
+    ...     stdout=sys.stdout.buffer)
+
+For an interactive shell, also pass a keyboard reader as ``stdin``.
+To keep the shell's display in sync with your window, pass a
+``queue.SimpleQueue`` as ``sizes``. Put the initial ``(columns, rows)``
+pair in the queue before calling ``execute_stream()``. Add a new pair
+whenever the window changes size.
+
+The client checks for new sizes between reads from ``stdin``. Have
+``read1(n)`` return ``None`` periodically while the keyboard is idle so
+the window can resize without a keystroke. Returning ``b''`` closes
+the stdin channel.
 
 Download files from a container
 -------------------------------

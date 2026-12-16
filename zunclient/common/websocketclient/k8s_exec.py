@@ -12,10 +12,12 @@
 
 """Exchange command input and output over a Kubernetes exec session."""
 
+from collections.abc import Iterator
 from concurrent import futures
 import contextlib
 import errno
 import json
+import queue
 import socket
 import threading
 
@@ -35,6 +37,7 @@ STDIN = 0
 STDOUT = 1
 STDERR = 2
 ERROR = 3
+RESIZE = 4
 CLOSE = 255
 
 
@@ -52,10 +55,11 @@ class ExecSession(object):
         self._ws = ws
 
     def stream(self, *, stdin=None, stdout=None, stderr=None,
+               sizes: queue.SimpleQueue[tuple[int, int]] | None = None,
                cancel: threading.Event | None = None) -> int:
         """Send input and read output until the command exits."""
         if cancel is None:
-            return self._stream(stdin, stdout, stderr)
+            return self._stream(stdin, stdout, stderr, sizes)
         if cancel.is_set():
             raise futures.CancelledError()
 
@@ -72,7 +76,7 @@ class ExecSession(object):
         watcher = threading.Thread(target=watch_cancellation)
         watcher.start()
         try:
-            return self._stream(stdin, stdout, stderr)
+            return self._stream(stdin, stdout, stderr, sizes)
         except exceptions.SessionError:
             if cancel.is_set():
                 raise futures.CancelledError() from None
@@ -89,8 +93,9 @@ class ExecSession(object):
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
 
-    def _stream(self, stdin, stdout, stderr) -> int:
-        if stdin is None:
+    def _stream(self, stdin, stdout, stderr,
+                sizes: queue.SimpleQueue[tuple[int, int]] | None) -> int:
+        if stdin is None and sizes is None:
             return self._receive_output(stdout, stderr)
 
         def wake_sender(_) -> None:
@@ -98,12 +103,12 @@ class ExecSession(object):
             self._interrupt()
 
         # A command can fill its output pipe before it reads any input.
-        # Keep reading in a worker while the caller supplies stdin.
+        # Keep reading while the caller sends input and terminal sizes.
         with futures.ThreadPoolExecutor(1) as pool:
             receiver = pool.submit(self._receive_output, stdout, stderr)
             receiver.add_done_callback(wake_sender)
             try:
-                self._send_input(stdin, receiver)
+                self._send_input(stdin, sizes, receiver)
                 return receiver.result()
             finally:
                 # If the input read failed, wake the receiver before
@@ -111,20 +116,15 @@ class ExecSession(object):
                 if not receiver.done():
                     self._interrupt()
 
-    def _send_input(self, stdin, receiver):
-        while not receiver.done():
-            # read1() returns available bytes without waiting for a full
-            # buffer. A live source can also return None while idle.
-            data = stdin.read1(65536)
+    def _send_input(self, stdin,
+                    sizes: queue.SimpleQueue[tuple[int, int]] | None,
+                    receiver: futures.Future[int]) -> None:
+        # Keep local reads outside the handler for socket errors.
+        for message in _input_messages(stdin, sizes, receiver):
             if receiver.done():
                 return
-            if data is None:
-                continue
             try:
-                if not data:
-                    self._ws.send_binary(bytes([CLOSE, STDIN]))
-                    return
-                self._ws.send_binary(bytes([STDIN]) + data)
+                self._ws.send_binary(message)
             except (BrokenPipeError, ConnectionResetError,
                     websocket.WebSocketConnectionClosedException):
                 # The command can exit before consuming all the input.
@@ -181,6 +181,45 @@ class ExecSession(object):
             # If the server closes the WebSocket first, close() can
             # leave the local socket open.
             self._ws.shutdown()
+
+
+def _input_messages(stdin, sizes: queue.SimpleQueue[tuple[int, int]] | None,
+                    receiver: futures.Future[int]) -> Iterator[bytes]:
+    """Yield pending resizes before each read from stdin."""
+    while stdin is not None and not receiver.done():
+        resize = _next_resize(sizes, timeout=0)
+        if resize is not None:
+            yield resize
+            continue
+
+        # read1() returns available bytes without waiting for a full
+        # buffer. A live source can also return None while idle.
+        data = stdin.read1(65536)
+        if data is None:
+            continue
+        if not data:
+            yield bytes([CLOSE, STDIN])
+            break
+        yield bytes([STDIN]) + data
+
+    # A command can start without stdin or keep running after EOF.
+    # Wait for resizes in short intervals so we notice when it exits.
+    while sizes is not None and not receiver.done():
+        resize = _next_resize(sizes, timeout=0.1)
+        if resize is not None:
+            yield resize
+
+
+def _next_resize(sizes: queue.SimpleQueue[tuple[int, int]] | None,
+                 timeout: float) -> bytes | None:
+    if sizes is None:
+        return None
+    try:
+        columns, rows = sizes.get(timeout=timeout)
+    except queue.Empty:
+        return None
+    size = json.dumps({'Width': columns, 'Height': rows})
+    return bytes([RESIZE]) + size.encode()
 
 
 def _close_reason(data):
