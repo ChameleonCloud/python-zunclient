@@ -15,7 +15,6 @@
 from concurrent import futures
 import contextlib
 import errno
-import io
 import json
 import socket
 import threading
@@ -51,17 +50,6 @@ class ExecSession(object):
 
     def __init__(self, ws):
         self._ws = ws
-        self.exit_code = None
-
-    def read_all(self):
-        """Read to the end; return (stdout, stderr) and set exit_code.
-
-        :raises exceptions.SessionError: If the session ends without an
-            exit code.
-        """
-        out, err = io.BytesIO(), io.BytesIO()
-        self.stream(stdout=out, stderr=err)
-        return out.getvalue(), err.getvalue()
 
     def stream(self, *, stdin=None, stdout=None, stderr=None,
                cancel: threading.Event | None = None) -> int:
@@ -178,10 +166,10 @@ class ExecSession(object):
                 output.flush()
 
         status = _parse_status(status_bytes) if status_bytes else None
-        self.exit_code = _exit_code(status)
-        if self.exit_code is None:
+        code = _exit_code(status)
+        if code is None:
             raise exceptions.SessionError(status, ended)
-        return self.exit_code
+        return code
 
     def close(self):
         """Close the session's websocket."""

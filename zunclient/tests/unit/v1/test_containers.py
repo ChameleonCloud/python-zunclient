@@ -18,6 +18,7 @@ import shutil
 import tarfile
 import tempfile
 import threading
+from typing import BinaryIO
 from unittest import mock
 
 import testtools
@@ -623,9 +624,12 @@ class ContainerManagerTest(testtools.TestCase):
         self.assertIsNone(containers)
 
     def _execute_run(self, connect, args, exit_code=0, **kwargs):
-        session = connect.return_value
-        session.read_all.return_value = (b'out\n', b'err\n')
-        session.exit_code = exit_code
+        def stream(*, stdout: BinaryIO, stderr: BinaryIO, **kwargs) -> int:
+            stdout.write(b'out\n')
+            stderr.write(b'err\n')
+            return exit_code
+
+        connect.return_value.stream.side_effect = stream
         return self.mgr.execute_run(CONTAINER1['id'], args, **kwargs)
 
     @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
@@ -673,6 +677,47 @@ class ContainerManagerTest(testtools.TestCase):
         result = self._execute_run(connect, CONTAINER1['command'],
                                    check=True)
         self.assertEqual(0, result.returncode)
+
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_execute_run_redirects_stdout_on_failure(self, connect):
+        out = io.BytesIO()
+
+        error = self.assertRaises(
+            exceptions.CommandFailed, self._execute_run, connect,
+            CONTAINER1['command'], stdout=out, exit_code=3, check=True)
+
+        self.assertEqual(b'out\n', out.getvalue())
+        self.assertIsNone(error.stdout)
+        self.assertEqual(b'err\n', error.stderr)
+        self.assertEqual(3, error.returncode)
+
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_execute_run_redirects_stderr(self, connect):
+        errors = io.BytesIO()
+
+        result = self._execute_run(connect, CONTAINER1['command'],
+                                   stderr=errors)
+
+        self.assertEqual(b'out\n', result.stdout)
+        self.assertIsNone(result.stderr)
+        self.assertEqual(b'err\n', errors.getvalue())
+
+    def test_execute_run_sends_input_and_captures_empty_stderr(self):
+        def cat(id: str, args: list[str], *, stdin: BinaryIO,
+                stdout: BinaryIO, stderr: BinaryIO) -> int:
+            stdout.write(stdin.read())
+            return 0
+
+        source = io.BytesIO(b'sample')
+        out = io.BytesIO()
+        with mock.patch.object(self.mgr, 'execute_stream', side_effect=cat):
+            result = self.mgr.execute_run(
+                CONTAINER1['id'], ['cat'], stdin=source, stdout=out)
+
+        self.assertFalse(source.closed)
+        self.assertEqual(b'sample', out.getvalue())
+        self.assertIsNone(result.stdout)
+        self.assertEqual(b'', result.stderr)
 
     @mock.patch('websocket.create_connection')
     def test_containers_execute_run_closes_on_error(self, connect):

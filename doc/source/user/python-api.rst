@@ -51,13 +51,36 @@ Then call methods on its managers::
     >>> zun.containers.run(name="my-container", image='nginx')
     <Container {...}>
 
+Capture or redirect command output
+----------------------------------
+
+By default, ``execute_run()`` captures stdout and stderr as bytes in
+``result.stdout`` and ``result.stderr``. If you pass an open binary file
+for either stream, the client writes that stream directly to the file
+and sets the corresponding result attribute to ``None``.
+
+This example runs ``gzip -c`` in a running Kubernetes-backed container.
+It writes the compressed log to stdout. Redirecting stdout to a local
+file keeps the log out of memory and leaves any error message in
+``result.stderr``::
+
+    >>> with open("app.log.gz", "wb") as output:
+    ...     result = zun.containers.execute_run(
+    ...         "my-container", ["gzip", "-c", "/var/log/app.log"],
+    ...         stdout=output)
+    >>> if result.returncode:
+    ...     print(result.stderr.decode(errors="replace"))
+
+Pass ``check=True`` to raise ``zunclient.exceptions.CommandFailed`` on a
+nonzero exit. The exception has the same ``returncode``, ``stdout`` and
+``stderr`` attributes as the result.
+
 Stream command output
 ---------------------
 
-Use ``execute_stream()`` to write stdout and stderr to binary streams
-without keeping the entire result in memory. This script saves a directory
-listing from a running Kubernetes-backed container to a file and displays
-errors on the terminal::
+Use ``execute_stream()`` to write output to binary streams. The client
+discards stdout or stderr if you omit it. This example saves a directory
+listing to a file and displays errors on the terminal::
 
     >>> import sys
     >>> with open("listing.txt", "wb") as output:
@@ -67,16 +90,16 @@ errors on the terminal::
 
 The call blocks until the session ends and returns the command's exit
 code. The client flushes each write as output arrives and leaves your
-streams open. If you omit ``stdout`` or ``stderr``, the client discards
-that output.
+streams open.
 
 If a write fails, the file may contain only part of the output. If the
-connection closes without an exit code, ``execute_stream()`` raises
-``zunclient.exceptions.SessionError``. The command may already have run.
+connection closes without an exit code, both ``execute_run()`` and
+``execute_stream()`` raise ``zunclient.exceptions.SessionError``. The command
+may already have run.
 
-To stop waiting for a command, pass a ``threading.Event`` as ``cancel``.
-For example, a timer can call ``cancel.set()`` after 30 seconds. The
-command may keep running in the container.
+To stop waiting for a command, pass a ``threading.Event`` as ``cancel``
+to ``execute_stream()``. For example, a timer can call ``cancel.set()``
+after 30 seconds. The command may keep running in the container.
 
 If the client receives an exit code before cancellation takes effect,
 ``execute_stream()`` returns it. Otherwise the call raises
@@ -88,8 +111,8 @@ on a local stream. The call waits for that operation to finish.
 Pipe a file into a command
 --------------------------
 
-Passing ``stdin`` to ``execute_stream()`` requires Zun API 1.42 or later.
-On earlier versions, the client raises
+Passing ``stdin`` to ``execute_run()`` or ``execute_stream()`` requires Zun API
+1.42 or later. On earlier versions, the client raises
 ``zunclient.exceptions.UnsupportedVersion`` before starting the command.
 
 Open the input file in binary mode. This example runs ``wc -c`` in the

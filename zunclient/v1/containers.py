@@ -12,9 +12,12 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from collections.abc import Sequence
 from concurrent import futures
+import io
 import shlex
 import threading
+from typing import BinaryIO
 from urllib import parse
 
 from zunclient import api_versions
@@ -35,7 +38,12 @@ CREATION_ATTRIBUTES = ['name', 'image', 'command', 'cpu', 'memory',
 
 
 class CommandResult:
-    """A command that ran in a container and exited."""
+    """A command that ran in a container and exited.
+
+    :ivar returncode: Integer exit code. Zero means success.
+    :ivar stdout: Captured bytes or ``None`` if redirected.
+    :ivar stderr: Captured bytes or ``None`` if redirected.
+    """
 
     def __init__(self, container, args, returncode, stdout, stderr):
         self.container = container
@@ -203,23 +211,51 @@ class ContainerManager(base.Manager):
         return self._action(id, '/execute',
                             qparams=kwargs)[1]
 
-    def execute_run(self, id, args, check=False):
-        """Run a command in the container and wait for it to exit.
+    def execute_run(self, id: str, args: str | Sequence[str],
+                    check: bool = False, *, stdin: BinaryIO | None = None,
+                    stdout: BinaryIO | None = None,
+                    stderr: BinaryIO | None = None) -> CommandResult:
+        """Run a command and wait for it to exit.
 
-        There is no timeout.
+        By default, the client captures stdout and stderr separately as
+        bytes. Pass a binary file for either output to write it as it
+        arrives. The client leaves your files open.
 
-        :param args: a list of arguments, or a command line (no shell).
-        :param check: if True, raise CommandFailed on a nonzero exit code.
-        :returns: a CommandResult, with stdout and stderr as bytes.
+        :param id: Container name or ID.
+        :param args: Arguments or a command line. To use a shell, invoke
+            it explicitly, as in ``['sh', '-c', 'ls | wc -l']``.
+        :param check: Require a zero exit code.
+        :param stdin: Buffered binary file to read with ``read1(n)`` until EOF.
+        :param stdout: Binary file for standard output.
+        :param stderr: Binary file for standard error.
+        :returns: A :class:`CommandResult` with the exit code and captured
+            output. Each redirected output is ``None``.
+        :raises zunclient.exceptions.UnsupportedVersion: If you pass stdin
+            with Zun API versions earlier than 1.42.
+        :raises zunclient.exceptions.CommandFailed: If ``check=True`` and
+            the command exits with a nonzero code. The exception includes
+            captured output and has ``None`` for each redirected output.
         :raises zunclient.exceptions.SessionError: If the session ends
             without an exit code, including when the program doesn't exist.
         """
-        session = self._exec_session(id, args)
-        try:
-            stdout, stderr = session.read_all()
-        finally:
-            session.close()
-        result = CommandResult(id, args, session.exit_code, stdout, stderr)
+        def _capture_buffer(stream: BinaryIO | None) -> io.BytesIO | None:
+            # If a stream is None, capture the output in a buffer
+            return io.BytesIO() if stream is None else None
+
+        def _captured_bytes(buffer: io.BytesIO | None) -> bytes | None:
+            # Return None if the output went directly to the caller's stream.
+            return buffer.getvalue() if buffer is not None else None
+
+        stdout_buffer = _capture_buffer(stdout)
+        stderr_buffer = _capture_buffer(stderr)
+        code = self.execute_stream(
+            id, args, stdin=stdin,
+            stdout=stdout_buffer or stdout,
+            stderr=stderr_buffer or stderr)
+
+        result = CommandResult(id, args, code,
+                               _captured_bytes(stdout_buffer),
+                               _captured_bytes(stderr_buffer))
         if check:
             result.check_returncode()
         return result
