@@ -12,7 +12,9 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from concurrent import futures
 import shlex
+import threading
 from urllib import parse
 
 from zunclient import api_versions
@@ -222,8 +224,8 @@ class ContainerManager(base.Manager):
             result.check_returncode()
         return result
 
-    def execute_stream(self, id, args, *, stdin=None, stdout=None,
-                       stderr=None):
+    def execute_stream(self, id, args, *, stdin=None, stdout=None, stderr=None,
+                       cancel: threading.Event | None = None) -> int:
         """Run a command with binary input and output streams.
 
         The command can write output while it reads stdin. At the end
@@ -242,16 +244,24 @@ class ContainerManager(base.Manager):
             should return ``None`` periodically while idle.
         :param stdout: File for standard output.
         :param stderr: File for standard error.
-        :returns: The command's integer exit code.
+        :param cancel: To stop waiting for the command, set this event
+            from another thread. The command may keep running in the
+            container. Cancellation cannot interrupt a connection attempt
+            or a read or write on a local stream.
+        :returns: The command's exit code.
+        :raises concurrent.futures.CancelledError: If cancellation takes
+            effect before the client receives an exit code.
+        :raises zunclient.exceptions.SessionError: If the session ends
+            without an exit code for any other reason.
         :raises zunclient.exceptions.UnsupportedVersion: If stdin is
             supplied before API 1.42.
         :raises OSError: If a file accepts only part of a write.
-        :raises zunclient.exceptions.SessionError: If the session ends
-            without an exit code.
         """
-        session = self._exec_session(id, args, pipe_stdin=stdin is not None)
+        session = self._exec_session(id, args, pipe_stdin=stdin is not None,
+                                     cancel=cancel)
         try:
-            return session.stream(stdin=stdin, stdout=stdout, stderr=stderr)
+            return session.stream(stdin=stdin, stdout=stdout, stderr=stderr,
+                                  cancel=cancel)
         finally:
             session.close()
 
@@ -304,8 +314,11 @@ class ContainerManager(base.Manager):
             raise exceptions.UnsupportedVersion(
                 "Piping stdin without a terminal requires API 1.42")
 
-    def _exec_session(self, id, args, *, pipe_stdin=False):
+    def _exec_session(self, id, args, *, pipe_stdin: bool = False,
+                      cancel: threading.Event | None = None):
         """Start a command over a websocket; return its ExecSession."""
+        if cancel is not None and cancel.is_set():
+            raise futures.CancelledError()
         options = {}
         if pipe_stdin:
             self._check_stdin_version()
@@ -321,6 +334,10 @@ class ContainerManager(base.Manager):
         # Instead of running when the REST API returns, the command begins
         # execution when the websocket connects.
         response = self.execute(id, command=command, run=False, **options)
+        # Don't start the command if the caller cancelled while Zun
+        # was preparing the URL.
+        if cancel is not None and cancel.is_set():
+            raise futures.CancelledError()
         return k8s_exec.connect(response['proxy_url'])
 
     def _process_execute_tty(self, kwargs):

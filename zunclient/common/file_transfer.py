@@ -19,6 +19,7 @@ import contextlib
 import os
 import posixpath
 import tarfile
+import threading
 from typing import BinaryIO
 
 from zunclient import exceptions
@@ -84,15 +85,17 @@ def download(execute_stream: Callable[..., int], container: str,
 
     # -- tells tar to treat `name` as a path even if it starts with '-'.
     args = ['tar', 'cf', '-', '-C', parent, '--', name]
+    cancel = threading.Event()
 
     def receive_archive(writer: BinaryIO) -> int:
         # Close the writer so the reader sees EOF even if execute_stream fails.
         with writer:
-            return execute_stream(container, args, stdout=writer)
+            return execute_stream(container, args, stdout=writer,
+                                  cancel=cancel)
 
     with _pipe() as (reader, writer), futures.ThreadPoolExecutor(1) as pool:
-        remote_tar = pool.submit(receive_archive, writer)
         try:
+            remote_tar = pool.submit(receive_archive, writer)
             _extract_archive(reader, dest_dir)
         except tarfile.ReadError:
             # If tar failed without sending an archive, report its failure.
@@ -101,7 +104,9 @@ def download(execute_stream: Callable[..., int], container: str,
             if not writer.closed or remote_tar.result() == 0:
                 raise
         finally:
-            # Release a blocked writer before the pool waits for it.
+            # The worker may be waiting for the container to send data
+            # or for us to read from a full pipe. Wake it in either case.
+            cancel.set()
             reader.close()
 
     code = remote_tar.result()
@@ -110,15 +115,33 @@ def download(execute_stream: Callable[..., int], container: str,
                                        stderr=b'')
 
 
-def _pack_archive(writer: BinaryIO, src_path: str) -> None:
-    # Close the writer to signal EOF even if a local file can't be read.
-    with writer, tarfile.open(fileobj=writer, mode='w|') as tar:
-        path = os.path.normpath(src_path)  # strip trailing '/'
-        # Store only the source name so tar won't recreate its parents.
-        name = os.path.basename(path)
-        # For '/', the name is empty. Use '.' to extract the contents
-        # directly into the destination directory.
-        tar.add(src_path, arcname=name or '.')
+def _archive_name(src_path: str) -> str:
+    path = os.path.normpath(src_path)  # strip trailing '/'
+    # Store only the source name so tar won't recreate its parents.
+    name = os.path.basename(path)
+    # For '/', the name is empty. Use '.' to extract the contents
+    # directly into the destination directory.
+    return name or '.'
+
+
+def _pack_archive(writer: BinaryIO, src_path: str,
+                  cancel: threading.Event) -> None:
+    source_error = None
+    try:
+        with writer, tarfile.open(fileobj=writer, mode='w|') as tar:
+            try:
+                tar.add(src_path, arcname=_archive_name(src_path))
+            except Exception as error:
+                # Closing the archive can block flushing a full pipe.
+                # Interrupt the sender before tarfile tries to flush.
+                source_error = error
+                cancel.set()
+                raise
+    except BrokenPipeError:
+        # Closing the reader can break that flush. Keep the source error.
+        if source_error is not None:
+            raise source_error from None
+        raise
 
 
 def upload(execute_stream: Callable[..., int], container: str,
@@ -135,12 +158,21 @@ def upload(execute_stream: Callable[..., int], container: str,
     """
     # tar reads the archive from stdin (-) and extracts it in dest_dir (-C).
     args = ['tar', 'xf', '-', '-C', dest_dir]
+    cancel = threading.Event()
+
     with _pipe() as (reader, writer), futures.ThreadPoolExecutor(1) as pool:
         # If tar exits early, the worker can block on a full pipe.
         # Close the reader before the pool waits for the worker.
-        with reader:
-            local_tar = pool.submit(_pack_archive, writer, src_path)
-            code = execute_stream(container, args, stdin=reader)
+        try:
+            with reader:
+                local_tar = pool.submit(_pack_archive, writer, src_path,
+                                        cancel)
+                code = execute_stream(container, args, stdin=reader,
+                                      cancel=cancel)
+        except futures.CancelledError:
+            # Report the local error that interrupted the upload.
+            local_tar.result()
+            raise
 
     # tar can extract everything it received even if the client failed
     # to read one of the local files.

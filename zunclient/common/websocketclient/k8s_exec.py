@@ -14,8 +14,11 @@
 
 from concurrent import futures
 import contextlib
+import errno
 import io
 import json
+import socket
+import threading
 
 from oslo_log import log as logging
 import websocket
@@ -60,8 +63,45 @@ class ExecSession(object):
         self.stream(stdout=out, stderr=err)
         return out.getvalue(), err.getvalue()
 
-    def stream(self, *, stdin=None, stdout=None, stderr=None):
+    def stream(self, *, stdin=None, stdout=None, stderr=None,
+               cancel: threading.Event | None = None) -> int:
         """Send input and read output until the command exits."""
+        if cancel is None:
+            return self._stream(stdin, stdout, stderr)
+        if cancel.is_set():
+            raise futures.CancelledError()
+
+        done = threading.Event()
+
+        def watch_cancellation() -> None:
+            # Neither the sender nor the receiver can check the event
+            # while blocked on the socket.
+            while not done.wait(0.05):
+                if cancel.is_set():
+                    self._interrupt()
+                    return
+
+        watcher = threading.Thread(target=watch_cancellation)
+        watcher.start()
+        try:
+            return self._stream(stdin, stdout, stderr)
+        except exceptions.SessionError:
+            if cancel.is_set():
+                raise futures.CancelledError() from None
+            raise
+        finally:
+            done.set()
+            watcher.join()
+
+    def _interrupt(self) -> None:
+        # websocket-client's abort() does nothing once the peer sends
+        # CLOSE, even if the reply is blocked behind a write to stdin.
+        sock = self._ws.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def _stream(self, stdin, stdout, stderr) -> int:
         if stdin is None:
             return self._receive_output(stdout, stderr)
 
@@ -76,14 +116,15 @@ class ExecSession(object):
                 # If the input read failed, wake the receiver before
                 # the pool waits for it to finish.
                 if not receiver.done():
-                    with contextlib.suppress(OSError):
-                        self._ws.abort()
+                    self._interrupt()
 
     def _send_input(self, stdin, receiver):
         while not receiver.done():
             # read1() returns available bytes without waiting for a full
             # buffer. A live source can also return None while idle.
             data = stdin.read1(65536)
+            if receiver.done():
+                return
             if data is None:
                 continue
             try:
@@ -95,6 +136,12 @@ class ExecSession(object):
                     websocket.WebSocketConnectionClosedException):
                 # The command can exit before consuming all the input.
                 # Let the receiver report the exit code.
+                return
+            except OSError as error:
+                # The receiver can close the socket during a send.
+                # Keep its result, including any exit code it received.
+                if error.errno != errno.EBADF:
+                    raise
                 return
 
     def _receive_output(self, stdout, stderr):
