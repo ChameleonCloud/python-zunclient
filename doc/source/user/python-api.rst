@@ -73,3 +73,20 @@ that output.
 If a write fails, the file may contain only part of the output. If the
 connection closes without an exit code, ``execute_stream()`` raises
 ``zunclient.exceptions.SessionError``. The command may already have run.
+
+Download files from a container
+-------------------------------
+
+Use ``copy_from()`` to download a file or directory from a running
+container that has ``tar`` installed. This example copies ``/srv/data``
+into the current directory as ``./data``::
+
+    >>> zun.containers.copy_from("my-container", "/srv/data", ".")
+
+The client extracts files as they arrive. A failed download can leave
+files overwritten or incomplete. If ``tar`` exits with a nonzero code,
+``copy_from()`` raises ``CommandFailed`` with that exit code and empty
+``stdout`` and ``stderr``.
+
+If an archive is cut short between files or a later header is damaged,
+``tarfile`` can stop without reporting that files are missing.
