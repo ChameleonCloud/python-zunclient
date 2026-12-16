@@ -222,25 +222,36 @@ class ContainerManager(base.Manager):
             result.check_returncode()
         return result
 
-    def execute_stream(self, id, args, *, stdout=None, stderr=None):
-        """Run a command and write its output as it arrives.
+    def execute_stream(self, id, args, *, stdin=None, stdout=None,
+                       stderr=None):
+        """Run a command with binary input and output streams.
+
+        The command can write output while it reads stdin. At the end
+        of the input, the client closes the command's stdin and keeps
+        reading its output and exit code. Your streams stay open.
 
         Pass open binary files for stdout, stderr or both. The client
-        discards any output you omit and leaves your files open. It
-        flushes each write before reading more output or the exit code.
+        discards any output you omit. It flushes each write before
+        reading more output or the exit code.
 
         :param id: Container name or ID.
         :param args: Arguments or command string, as in :meth:`execute_run`.
+        :param stdin: Buffered binary stream with a ``read1(n)`` method.
+            An empty byte string signals EOF. A blocked read can keep
+            this call waiting after the command exits. A live source
+            should return ``None`` periodically while idle.
         :param stdout: File for standard output.
         :param stderr: File for standard error.
         :returns: The command's integer exit code.
+        :raises zunclient.exceptions.UnsupportedVersion: If stdin is
+            supplied before API 1.42.
         :raises OSError: If a file accepts only part of a write.
         :raises zunclient.exceptions.SessionError: If the session ends
             without an exit code.
         """
-        session = self._exec_session(id, args)
+        session = self._exec_session(id, args, pipe_stdin=stdin is not None)
         try:
-            return session.stream(stdout=stdout, stderr=stderr)
+            return session.stream(stdin=stdin, stdout=stdout, stderr=stderr)
         finally:
             session.close()
 
@@ -267,8 +278,17 @@ class ContainerManager(base.Manager):
         """
         file_transfer.download(self.execute_stream, id, src_path, dest_dir)
 
-    def _exec_session(self, id, args):
+    def _exec_session(self, id, args, *, pipe_stdin=False):
         """Start a command over a websocket; return its ExecSession."""
+        options = {}
+        if pipe_stdin:
+            if self.api_version < api_versions.APIVersion('1.42'):
+                raise exceptions.UnsupportedVersion(
+                    "Piping stdin without a terminal requires API 1.42")
+            # interactive=True also requests a terminal unless we
+            # explicitly disable it. A terminal can change input bytes.
+            options.update(interactive=True, tty=False)
+
         command = args
         if not isinstance(command, str):
             # The server splits the command with shlex.split, which undoes
@@ -276,7 +296,7 @@ class ContainerManager(base.Manager):
             command = shlex.join(command)
         # Instead of running when the REST API returns, the command begins
         # execution when the websocket connects.
-        response = self.execute(id, command=command, run=False)
+        response = self.execute(id, command=command, run=False, **options)
         return k8s_exec.connect(response['proxy_url'])
 
     def _process_execute_tty(self, kwargs):

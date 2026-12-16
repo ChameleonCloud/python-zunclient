@@ -74,6 +74,26 @@ If a write fails, the file may contain only part of the output. If the
 connection closes without an exit code, ``execute_stream()`` raises
 ``zunclient.exceptions.SessionError``. The command may already have run.
 
+Pipe a file into a command
+--------------------------
+
+Passing ``stdin`` to ``execute_stream()`` requires Zun API 1.42 or later.
+On earlier versions, the client raises
+``zunclient.exceptions.UnsupportedVersion`` before starting the command.
+
+Open the input file in binary mode. This example runs ``wc -c`` in the
+container to count the bytes in a local file::
+
+    >>> import sys
+    >>> with open("input.txt", "rb") as source:
+    ...     code = zun.containers.execute_stream(
+    ...         "my-container", ["wc", "-c"], stdin=source,
+    ...         stdout=sys.stdout.buffer, stderr=sys.stderr.buffer)
+
+When the client reaches the end of the local file, it closes the
+command's stdin. ``wc`` can then print the byte count. The client
+keeps reading to get the output and exit code.
+
 Download files from a container
 -------------------------------
 

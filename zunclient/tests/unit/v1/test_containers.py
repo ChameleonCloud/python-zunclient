@@ -11,6 +11,7 @@
 #    under the License.
 
 import copy
+import io
 import os
 import shutil
 import tarfile
@@ -712,6 +713,27 @@ class ContainerManagerTest(testtools.TestCase):
     def _execute_url(self, **qparams):
         return '/v1/containers/%s/execute?%s' % (CONTAINER1['id'],
                                                  parse.urlencode(qparams))
+
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_execute_stream_requests_stdin_without_a_terminal(self, connect):
+        url = self._execute_url(command='wc -c', run=False,
+                                interactive=True, tty=False)
+        reply = ({}, {'proxy_url': 'wss://proxy'})
+        api = utils.FakeAPI({url: {'POST': reply}})
+        mgr = containers.ContainerManager(api)
+        stdin = io.BytesIO(b'abc')
+
+        mgr.execute_stream(CONTAINER1['id'], ['wc', '-c'], stdin=stdin)
+
+        connect.return_value.stream.assert_called_once_with(
+            stdin=stdin, stdout=None, stderr=None)
+
+    def test_execute_stream_requires_api_1_42_for_stdin_without_a_tty(self):
+        self.api.api_version = api_versions.APIVersion('1.41')
+        self.assertRaises(exceptions.UnsupportedVersion,
+                          self.mgr.execute_stream, CONTAINER1['id'], ['wc'],
+                          stdin=io.BytesIO(b'abc'))
+        self.assertEqual([], self.api.calls)
 
     def test_containers_execute_interactive_sends_tty_from_1_42(self):
         url = self._execute_url(command='sh', interactive=True, run=False,
