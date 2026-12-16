@@ -95,26 +95,47 @@ class ExecSession(object):
 
     def _stream(self, stdin, stdout, stderr,
                 sizes: queue.SimpleQueue[tuple[int, int]] | None) -> int:
+        # The client reads local input and sends it to the command's
+        # stdin in the container. If the same thread is used to both send and
+        # receive, this send could block the thread and prevent reading the
+        # remote command's output. Since output would not be drained, the
+        # remote command may then block writing its output, stop reading
+        # its input, and result in a deadlock.
+        #
+        # To avoid this case, the client uses a separate thread to receive
+        # data, preventing a blocked send from also blocking receive.
         if stdin is None and sizes is None:
             return self._receive_output(stdout, stderr)
 
-        def wake_sender(_) -> None:
+        # An idle shell can leave the reader waiting indefinitely.
+        # ThreadPoolExecutor joins even daemon threads at shutdown.
+        # Use a plain thread so the caller's daemon flag determines
+        # whether Python waits for the reader.
+        receiver: futures.Future[int] = futures.Future()
+        reader = threading.Thread(target=self._receive_in_thread,
+                                  args=(stdout, stderr, receiver))
+        reader.start()
+        try:
+            self._send_input(stdin, sizes, receiver)
+            return receiver.result()
+        finally:
+            # If sending fails, unblock the reader before we wait for it.
+            if not receiver.done():
+                self._interrupt()
+            reader.join()
+
+    def _receive_in_thread(self, stdout, stderr,
+                           receiver: futures.Future[int]) -> None:
+        """Pass the exit code or exception back to the sender."""
+        try:
+            code = self._receive_output(stdout, stderr)
+        except BaseException as error:
+            receiver.set_exception(error)
+        else:
+            receiver.set_result(code)
+        finally:
             # A sender blocked in send_binary() can't check receiver.done().
             self._interrupt()
-
-        # A command can fill its output pipe before it reads any input.
-        # Keep reading while the caller sends input and terminal sizes.
-        with futures.ThreadPoolExecutor(1) as pool:
-            receiver = pool.submit(self._receive_output, stdout, stderr)
-            receiver.add_done_callback(wake_sender)
-            try:
-                self._send_input(stdin, sizes, receiver)
-                return receiver.result()
-            finally:
-                # If the input read failed, wake the receiver before
-                # the pool waits for it to finish.
-                if not receiver.done():
-                    self._interrupt()
 
     def _send_input(self, stdin,
                     sizes: queue.SimpleQueue[tuple[int, int]] | None,
