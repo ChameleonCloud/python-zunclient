@@ -12,10 +12,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import io
-import posixpath
 import shlex
-import tarfile
 from urllib import parse
 
 from zunclient import api_versions
@@ -250,36 +247,25 @@ class ContainerManager(base.Manager):
     def copy_from(self, id, src_path, dest_dir):
         """Copy a file or directory from the container into dest_dir.
 
-        Run tar in the container and hold the archive in memory before
-        extracting it locally.
+        Extract files as tar sends them. If the copy fails, files in
+        dest_dir may already have been overwritten or partially written.
 
         Extraction uses Python's ``tarfile.data_filter`` policy, except that
         symbolic links may point outside dest_dir.
 
-        :raises CommandFailed: if tar in the container fails, for example
-            because src_path doesn't exist.
+        :returns: ``None`` after extraction and a zero exit code from tar.
+        :raises CommandFailed: if tar exits with a nonzero status.
+            For example, tar may skip an unreadable file while successfully
+            archiving the rest of a directory.
         :raises tarfile.FilterError: if extraction would write outside
             dest_dir or create a special file such as a device or FIFO.
-            Files already extracted are left in place.
-        :raises tarfile.ReadError: if the archive is incomplete. Nothing
-            is extracted in this case.
+        :raises tarfile.ReadError: if tarfile cannot read the archive,
+            for example if it ends in the middle of a file.
+        :raises zunclient.exceptions.SessionError: if the session ends
+            without an exit code.
+        :raises OSError: if the client cannot write to dest_dir.
         """
-        parent, name = posixpath.split(posixpath.normpath(src_path))
-        result = self.execute_run(
-            id, ['tar', 'cf', '-', '-C', parent or '.', name or '.'],
-            check=True)
-        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:
-            tar.getmembers()
-            # tar ends an archive with at least 1024 zero bytes. tarfile
-            # stops without an error at a damaged header, so check that
-            # everything after the last member is zeros.
-            rest = result.stdout[tar.offset:]
-            if len(rest) < 1024 or any(rest):
-                raise tarfile.ReadError(
-                    "The archive of %s from container %s is cut off or "
-                    "damaged" % (src_path, id))
-            tar.extractall(  # nosec B202
-                dest_dir, filter=file_transfer.download_filter)
+        file_transfer.download(self.execute_stream, id, src_path, dest_dir)
 
     def _exec_session(self, id, args):
         """Start a command over a websocket; return its ExecSession."""
