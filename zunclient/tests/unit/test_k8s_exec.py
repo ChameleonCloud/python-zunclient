@@ -10,6 +10,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from concurrent import futures
 import io
 import queue
 import socket
@@ -113,10 +114,26 @@ class ExecSessionTest(testtools.TestCase):
         self.assertEqual(0, code)
         self.assertEqual(b'ready\n3 bytes\n', stdout.getvalue())
 
+    def test_cancel_interrupts_a_blocked_read(self):
+        cancel = threading.Event()
+        interrupted = threading.Event()
+        ws = mock.Mock()
+        ws.sock.shutdown.side_effect = lambda how: interrupted.set()
+
+        def receive():
+            cancel.set()
+            self.assertTrue(interrupted.wait(2), "Still waiting for output")
+            raise ConnectionResetError()
+
+        ws.recv_data.side_effect = receive
+        session = k8s_exec.ExecSession(ws)
+        self.assertRaises(futures.CancelledError, session.stream,
+                          cancel=cancel)
+
     def test_propagates_a_local_input_error(self):
         ws = mock.Mock()
         aborted = threading.Event()
-        ws.abort.side_effect = aborted.set
+        ws.sock.shutdown.side_effect = lambda how: aborted.set()
 
         def receive():
             aborted.wait(2)

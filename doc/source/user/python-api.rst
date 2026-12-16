@@ -74,6 +74,17 @@ If a write fails, the file may contain only part of the output. If the
 connection closes without an exit code, ``execute_stream()`` raises
 ``zunclient.exceptions.SessionError``. The command may already have run.
 
+To stop waiting for a command, pass a ``threading.Event`` as ``cancel``.
+For example, a timer can call ``cancel.set()`` after 30 seconds. The
+command may keep running in the container.
+
+If the client receives an exit code before cancellation takes effect,
+``execute_stream()`` returns it. Otherwise the call raises
+``concurrent.futures.CancelledError``.
+
+Cancellation cannot interrupt a connection attempt or a read or write
+on a local stream. The call waits for that operation to finish.
+
 Pipe a file into a command
 --------------------------
 

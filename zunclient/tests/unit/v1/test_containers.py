@@ -10,12 +10,14 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from concurrent import futures
 import copy
 import io
 import os
 import shutil
 import tarfile
 import tempfile
+import threading
 from unittest import mock
 
 import testtools
@@ -710,6 +712,27 @@ class ContainerManagerTest(testtools.TestCase):
         with open(path, 'rb') as results:
             self.assertEqual(b'first\nsecond\n', results.read())
 
+    def test_cancel_before_execution_skips_request(self):
+        cancel = threading.Event()
+        cancel.set()
+
+        self.assertRaises(futures.CancelledError, self.mgr.execute_stream,
+                          CONTAINER1['id'], ['sh'], cancel=cancel)
+        self.assertEqual([], self.api.calls)
+
+    @mock.patch('websocket.create_connection')
+    def test_cancel_while_waiting_for_zun_skips_connection(self, connect):
+        cancel = threading.Event()
+
+        def execute(*args, **kwargs):
+            cancel.set()
+            return {'proxy_url': 'ws://proxy.example/'}
+
+        with mock.patch.object(self.mgr, 'execute', side_effect=execute):
+            self.assertRaises(futures.CancelledError, self.mgr.execute_stream,
+                              CONTAINER1['id'], ['sh'], cancel=cancel)
+        connect.assert_not_called()
+
     def _execute_url(self, **qparams):
         return '/v1/containers/%s/execute?%s' % (CONTAINER1['id'],
                                                  parse.urlencode(qparams))
@@ -726,7 +749,7 @@ class ContainerManagerTest(testtools.TestCase):
         mgr.execute_stream(CONTAINER1['id'], ['wc', '-c'], stdin=stdin)
 
         connect.return_value.stream.assert_called_once_with(
-            stdin=stdin, stdout=None, stderr=None)
+            stdin=stdin, stdout=None, stderr=None, cancel=None)
 
     def test_execute_stream_requires_api_1_42_for_stdin_without_a_tty(self):
         self.api.api_version = api_versions.APIVersion('1.41')
@@ -948,7 +971,7 @@ class CopyFromTest(testtools.TestCase):
         os.mkdir(self.dest)
 
     def tar_output(self, execute_stream, data, *, exit_code=0):
-        def stream(id, args, *, stdout):
+        def stream(id, args, *, stdout, cancel):
             stdout.write(data)
             return exit_code
 
@@ -967,7 +990,7 @@ class CopyFromTest(testtools.TestCase):
         self.mgr.copy_from('1234', '/srv/data/', self.dest)
         execute_stream.assert_called_once_with(
             '1234', ['tar', 'cf', '-', '-C', '/srv', '--', 'data'],
-            stdout=mock.ANY)
+            stdout=mock.ANY, cancel=mock.ANY)
         data = os.path.join(self.dest, 'data')
         with open(os.path.join(data, 'a.txt'), 'rb') as f:
             self.assertEqual(b'hello\n', f.read())
@@ -980,7 +1003,22 @@ class CopyFromTest(testtools.TestCase):
         self.mgr.copy_from('1234', '/', self.dest)
         execute_stream.assert_called_once_with(
             '1234', ['tar', 'cf', '-', '-C', '/', '--', '.'],
-            stdout=mock.ANY)
+            stdout=mock.ANY, cancel=mock.ANY)
+
+    def test_copy_from_cancels_tar_when_extraction_fails(self, execute_stream):
+        cancelled = False
+
+        def wait_for_cancel(id, args, *, stdout, cancel):
+            nonlocal cancelled
+            stdout.write(tar_archive(member('../escape', b'x')))
+            stdout.flush()
+            cancelled = cancel.wait(2)
+            return 0
+
+        execute_stream.side_effect = wait_for_cancel
+        self.assertRaises(tarfile.OutsideDestinationError,
+                          self.mgr.copy_from, '1234', 'data', self.dest)
+        self.assertTrue(cancelled, "The worker waited for tar after failure")
 
     def test_copy_from_refuses_path_outside_dest(self, execute_stream):
         self.archive(execute_stream, member('../escape.txt', b'x'))
@@ -1049,7 +1087,7 @@ class CopyFromTest(testtools.TestCase):
 
     def test_copy_from_raises_session_error_without_an_exit_code(
             self, execute_stream):
-        def disconnect_after_archive(id, args, *, stdout):
+        def disconnect_after_archive(id, args, *, stdout, cancel):
             stdout.write(tar_archive(member('a.txt', b'a')))
             raise exceptions.SessionError(reason='connection lost')
 
@@ -1083,7 +1121,7 @@ class CopyToTest(testtools.TestCase):
         with open(os.path.join(src, 'file'), 'wb') as f:
             f.write(b'\x00\xff')
 
-        def read_archive(id, args, *, stdin):
+        def read_archive(id, args, *, stdin, cancel):
             with tarfile.open(fileobj=io.BytesIO(stdin.read())) as tar:
                 uploaded = tar.extractfile('inputs/file')
                 self.assertEqual(b'\x00\xff', uploaded.read())
@@ -1092,16 +1130,28 @@ class CopyToTest(testtools.TestCase):
         execute_stream.side_effect = read_archive
         self.assertIsNone(self.mgr.copy_to('1234', src + '/', '/srv'))
         execute_stream.assert_called_once_with(
-            '1234', ['tar', 'xf', '-', '-C', '/srv'], stdin=mock.ANY)
+            '1234', ['tar', 'xf', '-', '-C', '/srv'], stdin=mock.ANY,
+            cancel=mock.ANY)
 
     def test_copy_to_reports_missing_source_even_if_tar_succeeds(
             self, execute_stream):
         # bsdtar accepts an empty input stream as an empty archive.
-        def read_until_eof(id, args, *, stdin):
+        def read_until_eof(id, args, *, stdin, cancel):
             stdin.read()
             return 0
 
         execute_stream.side_effect = read_until_eof
+        missing = os.path.join(self.tmp, 'missing')
+        self.assertRaises(FileNotFoundError,
+                          self.mgr.copy_to, '1234', missing, '/srv')
+
+    def test_copy_to_cancels_tar_when_the_source_is_missing(
+            self, execute_stream):
+        def wait_for_exit_code(id, args, *, stdin, cancel):
+            self.assertTrue(cancel.wait(2), "Still waiting for tar")
+            raise futures.CancelledError()
+
+        execute_stream.side_effect = wait_for_exit_code
         missing = os.path.join(self.tmp, 'missing')
         self.assertRaises(FileNotFoundError,
                           self.mgr.copy_to, '1234', missing, '/srv')
