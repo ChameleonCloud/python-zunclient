@@ -74,15 +74,17 @@ class ExecSessionTest(testtools.TestCase):
     def test_stdout_stderr_and_exit_code(self):
         ws = FakeWebSocket([OUT, ERR, EXIT_3, CLOSE])
         session = k8s_exec.ExecSession(ws)
-        stdout, stderr = session.read_all()
-        self.assertEqual(b'out\n', stdout)
-        self.assertEqual(b'err\n', stderr)
-        self.assertEqual(3, session.exit_code)
+        out, err = io.BytesIO(), io.BytesIO()
+
+        code = session.stream(stdout=out, stderr=err)
+
+        self.assertEqual(b'out\n', out.getvalue())
+        self.assertEqual(b'err\n', err.getvalue())
+        self.assertEqual(3, code)
 
     def test_success_is_exit_code_0(self):
         session = k8s_exec.ExecSession(FakeWebSocket([SUCCESS, CLOSE]))
-        self.assertEqual((b'', b''), session.read_all())
-        self.assertEqual(0, session.exit_code)
+        self.assertEqual(0, session.stream())
 
     def test_reads_a_prompt_before_input_and_a_reply_after_eof(self):
         ws = mock.Mock()
@@ -196,40 +198,39 @@ class ExecSessionTest(testtools.TestCase):
 
     def test_close_without_status_raises(self):
         session = k8s_exec.ExecSession(FakeWebSocket([OUT, CLOSE]))
-        e = self.assertRaises(exceptions.SessionError, session.read_all)
+        e = self.assertRaises(exceptions.SessionError, session.stream)
         self.assertIsNone(e.status)
         self.assertEqual('closed with code 1000', e.reason)
-        self.assertIsNone(session.exit_code)
 
     def test_close_reason_is_kept(self):
         session = k8s_exec.ExecSession(FakeWebSocket([
             (websocket.ABNF.OPCODE_CLOSE, b'\x03\xf3backend gone')]))
-        e = self.assertRaises(exceptions.SessionError, session.read_all)
+        e = self.assertRaises(exceptions.SessionError, session.stream)
         self.assertEqual('closed with code 1011: backend gone', e.reason)
 
     def test_lost_connection_raises(self):
         for error in (websocket.WebSocketConnectionClosedException('gone'),
                       ConnectionResetError('reset')):
             session = k8s_exec.ExecSession(FakeWebSocket([error]))
-            e = self.assertRaises(exceptions.SessionError, session.read_all)
+            e = self.assertRaises(exceptions.SessionError, session.stream)
             self.assertEqual(repr(error), e.reason)
             self.assertIn(str(error), str(e))
 
     def test_kubernetes_failure_raises_with_status(self):
         session = k8s_exec.ExecSession(FakeWebSocket([INTERNAL_ERROR, CLOSE]))
-        e = self.assertRaises(exceptions.SessionError, session.read_all)
+        e = self.assertRaises(exceptions.SessionError, session.stream)
         self.assertEqual('InternalError', e.status['reason'])
         self.assertIn('executable file not found', str(e))
 
     def test_unreadable_exit_code_raises(self):
         session = k8s_exec.ExecSession(FakeWebSocket([
             (BINARY, EXIT_3[1].replace(b'"3"', b'"three"')), CLOSE]))
-        self.assertRaises(exceptions.SessionError, session.read_all)
+        self.assertRaises(exceptions.SessionError, session.stream)
 
     def test_unreadable_status_raises(self):
         session = k8s_exec.ExecSession(FakeWebSocket([
             (BINARY, b'\x03not json'), CLOSE]))
-        e = self.assertRaises(exceptions.SessionError, session.read_all)
+        e = self.assertRaises(exceptions.SessionError, session.stream)
         self.assertIsNone(e.status)
 
     def test_session_calls_websocket_close(self):
