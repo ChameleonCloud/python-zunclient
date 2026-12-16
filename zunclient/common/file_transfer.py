@@ -108,3 +108,49 @@ def download(execute_stream: Callable[..., int], container: str,
     if code:
         raise exceptions.CommandFailed(container, args, code, stdout=b'',
                                        stderr=b'')
+
+
+def _pack_archive(writer: BinaryIO, src_path: str) -> None:
+    # Close the writer to signal EOF even if a local file can't be read.
+    with writer, tarfile.open(fileobj=writer, mode='w|') as tar:
+        path = os.path.normpath(src_path)  # strip trailing '/'
+        # Store only the source name so tar won't recreate its parents.
+        name = os.path.basename(path)
+        # For '/', the name is empty. Use '.' to extract the contents
+        # directly into the destination directory.
+        tar.add(src_path, arcname=name or '.')
+
+
+def upload(execute_stream: Callable[..., int], container: str,
+           src_path: str, dest_dir: str) -> None:
+    """Copy src_path into dest_dir in the container using a tar stream.
+
+    :param execute_stream: Runs tar in the container, reads the archive
+        from the binary stream passed as ``stdin`` and returns tar's exit code.
+    :param container: Container name or ID.
+    :param src_path: Local file or directory to send.
+    :param dest_dir: Existing directory in the container to extract into.
+    :returns: ``None`` once the client finishes writing the archive and
+        tar exits with code zero.
+    """
+    # tar reads the archive from stdin (-) and extracts it in dest_dir (-C).
+    args = ['tar', 'xf', '-', '-C', dest_dir]
+    with _pipe() as (reader, writer), futures.ThreadPoolExecutor(1) as pool:
+        # If tar exits early, the worker can block on a full pipe.
+        # Close the reader before the pool waits for the worker.
+        with reader:
+            local_tar = pool.submit(_pack_archive, writer, src_path)
+            code = execute_stream(container, args, stdin=reader)
+
+    # tar can extract everything it received even if the client failed
+    # to read one of the local files.
+    try:
+        local_tar.result()
+    except BrokenPipeError:
+        # If tar failed, report its exit code. Otherwise the broken pipe
+        # is the only indication that the upload was incomplete.
+        if code == 0:
+            raise
+    if code:
+        raise exceptions.CommandFailed(container, args, code, stdout=b'',
+                                       stderr=b'')

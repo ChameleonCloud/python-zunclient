@@ -110,3 +110,17 @@ files overwritten or incomplete. If ``tar`` exits with a nonzero code,
 
 If an archive is cut short between files or a later header is damaged,
 ``tarfile`` can stop without reporting that files are missing.
+
+Upload files to a container
+---------------------------
+
+Use ``copy_to()`` to upload a local file or directory to a running container.
+Uploads require Zun API 1.42 or later and ``tar`` in the container.
+This example copies the local directory ``inputs`` into the existing
+directory ``/srv``, creating ``/srv/inputs``::
+
+    >>> zun.containers.copy_to("my-container", "inputs", "/srv")
+
+The client streams a tar archive to the container, so the whole archive
+doesn't need to fit in memory. A failed upload can leave files overwritten
+or incomplete in the container.

@@ -278,13 +278,37 @@ class ContainerManager(base.Manager):
         """
         file_transfer.download(self.execute_stream, id, src_path, dest_dir)
 
+    def copy_to(self, id, src_path, dest_dir):
+        """Copy a local file or directory into dest_dir in the container.
+
+        The container must have tar installed and dest_dir must already
+        exist. If the copy fails, files in dest_dir may already have been
+        overwritten or partially written.
+
+        :returns: ``None`` after the client reads the source and tar exits
+            successfully in the container.
+        :raises zunclient.exceptions.UnsupportedVersion: if the selected
+            API version is earlier than 1.42.
+        :raises OSError: if the client cannot read the source.
+        :raises CommandFailed: if tar exits with a nonzero status and
+            the client had no local read error.
+        :raises zunclient.exceptions.SessionError: if the session ends
+            without an exit code.
+        """
+        # Check before the upload worker starts reading local files.
+        self._check_stdin_version()
+        file_transfer.upload(self.execute_stream, id, src_path, dest_dir)
+
+    def _check_stdin_version(self):
+        if self.api_version < api_versions.APIVersion('1.42'):
+            raise exceptions.UnsupportedVersion(
+                "Piping stdin without a terminal requires API 1.42")
+
     def _exec_session(self, id, args, *, pipe_stdin=False):
         """Start a command over a websocket; return its ExecSession."""
         options = {}
         if pipe_stdin:
-            if self.api_version < api_versions.APIVersion('1.42'):
-                raise exceptions.UnsupportedVersion(
-                    "Piping stdin without a terminal requires API 1.42")
+            self._check_stdin_version()
             # interactive=True also requests a terminal unless we
             # explicitly disable it. A terminal can change input bytes.
             options.update(interactive=True, tty=False)
