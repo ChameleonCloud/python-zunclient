@@ -105,10 +105,15 @@ class ExecSession(object):
         if stdin is None:
             return self._receive_output(stdout, stderr)
 
+        def wake_sender(_) -> None:
+            # A sender blocked in send_binary() can't check receiver.done().
+            self._interrupt()
+
         # A command can fill its output pipe before it reads any input.
         # Keep reading in a worker while the caller supplies stdin.
         with futures.ThreadPoolExecutor(1) as pool:
             receiver = pool.submit(self._receive_output, stdout, stderr)
+            receiver.add_done_callback(wake_sender)
             try:
                 self._send_input(stdin, receiver)
                 return receiver.result()
