@@ -12,6 +12,7 @@
 
 from concurrent import futures
 import io
+import json
 import queue
 import socket
 import threading
@@ -115,6 +116,44 @@ class ExecSessionTest(testtools.TestCase):
 
         self.assertEqual(0, code)
         self.assertEqual(b'ready\n3 bytes\n', stdout.getvalue())
+
+    def test_sends_initial_size_and_resizes_while_idle(self):
+        ws = mock.Mock()
+        sent = queue.Queue()
+        ws.send_binary.side_effect = sent.put
+        sizes = queue.SimpleQueue()
+        sizes.put((80, 24))
+        resized = threading.Event()
+
+        def keyboard():
+            yield b'stty size\n'
+            sizes.put((100, 30))
+            sizes.put((120, 40))
+            yield None
+            self.assertTrue(resized.wait(2), 'Resize needed another keystroke')
+            yield b''
+
+        def check_size(columns: int, rows: int) -> None:
+            message = sent.get(timeout=2)
+            self.assertEqual(b'\x04', message[:1])
+            self.assertEqual({'Width': columns, 'Height': rows},
+                             json.loads(message[1:]))
+
+        def command():
+            check_size(80, 24)
+            self.assertEqual(b'\x00stty size\n', sent.get(timeout=2))
+            check_size(100, 30)
+            check_size(120, 40)
+            resized.set()
+            self.assertEqual(b'\xff\x00', sent.get(timeout=2))
+            yield SUCCESS
+            yield CLOSE
+
+        stdin = mock.Mock()
+        stdin.read1.side_effect = keyboard()
+        ws.recv_data.side_effect = command()
+        code = k8s_exec.ExecSession(ws).stream(stdin=stdin, sizes=sizes)
+        self.assertEqual(0, code)
 
     def test_cancel_interrupts_a_blocked_read(self):
         cancel = threading.Event()

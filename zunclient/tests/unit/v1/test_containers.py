@@ -14,6 +14,7 @@ from concurrent import futures
 import copy
 import io
 import os
+import queue
 import shutil
 import tarfile
 import tempfile
@@ -794,7 +795,45 @@ class ContainerManagerTest(testtools.TestCase):
         mgr.execute_stream(CONTAINER1['id'], ['wc', '-c'], stdin=stdin)
 
         connect.return_value.stream.assert_called_once_with(
-            stdin=stdin, stdout=None, stderr=None, cancel=None)
+            stdin=stdin, stdout=None, stderr=None, sizes=None, cancel=None)
+
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_execute_stream_requests_a_shell_with_resize_events(self, connect):
+        url = self._execute_url(command='sh', run=False,
+                                interactive=True, tty=True)
+        reply = ({}, {'proxy_url': 'wss://proxy'})
+        api = utils.FakeAPI({url: {'POST': reply}})
+        mgr = containers.ContainerManager(api)
+        sizes = queue.SimpleQueue()
+        sizes.put((80, 24))
+        stdin = io.BytesIO(b'exit\n')
+
+        mgr.execute_stream(CONTAINER1['id'], ['sh'], stdin=stdin,
+                           tty=True, sizes=sizes)
+
+        connect.return_value.stream.assert_called_once_with(
+            stdin=stdin, stdout=None, stderr=None, sizes=sizes, cancel=None)
+
+    @mock.patch('websocket.create_connection')
+    def test_execute_stream_sends_size_without_stdin(self, connect):
+        url = self._execute_url(command='stty size', run=False, tty=True)
+        reply = ({}, {'proxy_url': 'wss://proxy'})
+        api = utils.FakeAPI({url: {'POST': reply}})
+        mgr = containers.ContainerManager(api)
+        sizes = queue.SimpleQueue()
+        sizes.put((80, 24))
+        sent = queue.Queue()
+        connect.return_value.send_binary.side_effect = sent.put
+
+        def command():
+            self.assertEqual(b'\x04', sent.get(timeout=2)[:1])
+            yield websocket.ABNF.OPCODE_BINARY, b'\x03{"status":"Success"}'
+            yield websocket.ABNF.OPCODE_CLOSE, b''
+
+        connect.return_value.recv_data.side_effect = command()
+        code = mgr.execute_stream(CONTAINER1['id'], ['stty', 'size'],
+                                  tty=True, sizes=sizes)
+        self.assertEqual(0, code)
 
     def test_execute_stream_requires_api_1_42_for_stdin_without_a_tty(self):
         self.api.api_version = api_versions.APIVersion('1.41')

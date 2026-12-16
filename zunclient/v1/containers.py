@@ -15,6 +15,7 @@
 from collections.abc import Sequence
 from concurrent import futures
 import io
+import queue
 import shlex
 import threading
 from typing import BinaryIO
@@ -261,11 +262,13 @@ class ContainerManager(base.Manager):
         return result
 
     def execute_stream(self, id, args, *, stdin=None, stdout=None, stderr=None,
+                       tty: bool = False,
+                       sizes: queue.SimpleQueue[tuple[int, int]] | None = None,
                        cancel: threading.Event | None = None) -> int:
         """Run a command with binary input and output streams.
 
         The command can write output while it reads stdin. At the end
-        of the input, the client closes the command's stdin and keeps
+        of the input, the client closes the stdin channel and keeps
         reading its output and exit code. Your streams stay open.
 
         Pass open binary files for stdout, stderr or both. The client
@@ -277,9 +280,15 @@ class ContainerManager(base.Manager):
         :param stdin: Buffered binary stream with a ``read1(n)`` method.
             An empty byte string signals EOF. A blocked read can keep
             this call waiting after the command exits. A live source
-            should return ``None`` periodically while idle.
+            should return ``None`` periodically while idle so the client
+            can send resizes and notice when the command exits.
         :param stdout: File for standard output.
         :param stderr: File for standard error.
+        :param tty: Request a terminal. Kubernetes sends both output
+            streams to ``stdout`` in this mode.
+        :param sizes: With ``tty=True``, a queue of ``(columns, rows)`` pairs.
+            Put the initial size in the queue before calling this method
+            and add a pair each time the terminal changes size.
         :param cancel: To stop waiting for the command, set this event
             from another thread. The command may keep running in the
             container. Cancellation cannot interrupt a connection attempt
@@ -289,15 +298,15 @@ class ContainerManager(base.Manager):
             effect before the client receives an exit code.
         :raises zunclient.exceptions.SessionError: If the session ends
             without an exit code for any other reason.
-        :raises zunclient.exceptions.UnsupportedVersion: If stdin is
-            supplied before API 1.42.
+        :raises zunclient.exceptions.UnsupportedVersion: If you request
+            stdin and a terminal independently before API 1.42.
         :raises OSError: If a file accepts only part of a write.
         """
-        session = self._exec_session(id, args, pipe_stdin=stdin is not None,
-                                     cancel=cancel)
+        session = self._exec_session(id, args, has_stdin=stdin is not None,
+                                     tty=tty, cancel=cancel)
         try:
             return session.stream(stdin=stdin, stdout=stdout, stderr=stderr,
-                                  cancel=cancel)
+                                  sizes=sizes, cancel=cancel)
         finally:
             session.close()
 
@@ -342,25 +351,28 @@ class ContainerManager(base.Manager):
             without an exit code.
         """
         # Check before the upload worker starts reading local files.
-        self._check_stdin_version()
+        self._check_independent_tty()
         file_transfer.upload(self.execute_stream, id, src_path, dest_dir)
 
-    def _check_stdin_version(self):
+    def _check_independent_tty(self) -> None:
         if self.api_version < api_versions.APIVersion('1.42'):
             raise exceptions.UnsupportedVersion(
-                "Piping stdin without a terminal requires API 1.42")
+                "Requesting stdin or a terminal alone requires API 1.42")
 
-    def _exec_session(self, id, args, *, pipe_stdin: bool = False,
-                      cancel: threading.Event | None = None):
-        """Start a command over a websocket; return its ExecSession."""
+    def _exec_session(
+            self, id, args, *, has_stdin: bool = False, tty: bool = False,
+            cancel: threading.Event | None = None) -> k8s_exec.ExecSession:
+        """Open the command's WebSocket at the URL returned by Zun."""
         if cancel is not None and cancel.is_set():
             raise futures.CancelledError()
         options = {}
-        if pipe_stdin:
-            self._check_stdin_version()
-            # interactive=True also requests a terminal unless we
-            # explicitly disable it. A terminal can change input bytes.
-            options.update(interactive=True, tty=False)
+        if has_stdin:
+            options['interactive'] = True
+        # By default, interactive=True also requests a terminal.
+        # API 1.42 lets us request either one on its own.
+        if has_stdin != tty:
+            self._check_independent_tty()
+            options['tty'] = tty
 
         command = args
         if not isinstance(command, str):
