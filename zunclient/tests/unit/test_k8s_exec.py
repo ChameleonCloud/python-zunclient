@@ -10,7 +10,10 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import io
+import queue
 import socket
+import threading
 from unittest import mock
 
 import testtools
@@ -61,7 +64,7 @@ class ConnectTest(testtools.TestCase):
         session = k8s_exec.connect('wss://proxy.example:6784/?token=t')
         create_connection.assert_called_once_with(
             'wss://proxy.example:6784/?token=t',
-            subprotocols=['v5.channel.k8s.io'])
+            subprotocols=['v5.channel.k8s.io'], enable_multithread=True)
         self.assertIs(create_connection.return_value, session._ws)
 
 
@@ -79,6 +82,56 @@ class ExecSessionTest(testtools.TestCase):
         session = k8s_exec.ExecSession(FakeWebSocket([SUCCESS, CLOSE]))
         self.assertEqual((b'', b''), session.read_all())
         self.assertEqual(0, session.exit_code)
+
+    def test_reads_a_prompt_before_input_and_a_reply_after_eof(self):
+        ws = mock.Mock()
+        sent = queue.Queue()
+        ws.send_binary.side_effect = sent.put
+        prompt = threading.Event()
+
+        def command():
+            yield BINARY, b'\x01ready\n'
+            prompt.set()
+            self.assertEqual(b'\x00abc', sent.get(timeout=2))
+            self.assertEqual(b'\xff\x00', sent.get(timeout=2))
+            yield BINARY, b'\x013 bytes\n'
+            yield SUCCESS
+            yield CLOSE
+
+        ws.recv_data.side_effect = command()
+        source = io.BytesIO(b'abc')
+
+        def read_input(size):
+            self.assertTrue(prompt.wait(2), 'Timed out waiting for the prompt')
+            return source.read1(size)
+
+        stdin = mock.Mock()
+        stdin.read1.side_effect = read_input
+        stdout = io.BytesIO()
+        code = k8s_exec.ExecSession(ws).stream(stdin=stdin, stdout=stdout)
+
+        self.assertEqual(0, code)
+        self.assertEqual(b'ready\n3 bytes\n', stdout.getvalue())
+
+    def test_propagates_a_local_input_error(self):
+        ws = mock.Mock()
+        aborted = threading.Event()
+        ws.abort.side_effect = aborted.set
+
+        def receive():
+            aborted.wait(2)
+            return CLOSE
+
+        ws.recv_data.side_effect = receive
+        stdin = mock.Mock()
+        error = ConnectionResetError('input disconnected')
+        stdin.read1.side_effect = error
+
+        session = k8s_exec.ExecSession(ws)
+        raised = self.assertRaises(ConnectionResetError, session.stream,
+                                   stdin=stdin)
+        self.assertIs(error, raised)
+        self.assertTrue(aborted.is_set(), 'The receiver was left waiting')
 
     def test_status_split_across_two_messages(self):
         ws = FakeWebSocket([

@@ -11,6 +11,7 @@
 #    under the License.
 
 import copy
+import io
 import os
 import shutil
 import tarfile
@@ -713,6 +714,27 @@ class ContainerManagerTest(testtools.TestCase):
         return '/v1/containers/%s/execute?%s' % (CONTAINER1['id'],
                                                  parse.urlencode(qparams))
 
+    @mock.patch('zunclient.common.websocketclient.k8s_exec.connect')
+    def test_execute_stream_requests_stdin_without_a_terminal(self, connect):
+        url = self._execute_url(command='wc -c', run=False,
+                                interactive=True, tty=False)
+        reply = ({}, {'proxy_url': 'wss://proxy'})
+        api = utils.FakeAPI({url: {'POST': reply}})
+        mgr = containers.ContainerManager(api)
+        stdin = io.BytesIO(b'abc')
+
+        mgr.execute_stream(CONTAINER1['id'], ['wc', '-c'], stdin=stdin)
+
+        connect.return_value.stream.assert_called_once_with(
+            stdin=stdin, stdout=None, stderr=None)
+
+    def test_execute_stream_requires_api_1_42_for_stdin_without_a_tty(self):
+        self.api.api_version = api_versions.APIVersion('1.41')
+        self.assertRaises(exceptions.UnsupportedVersion,
+                          self.mgr.execute_stream, CONTAINER1['id'], ['wc'],
+                          stdin=io.BytesIO(b'abc'))
+        self.assertEqual([], self.api.calls)
+
     def test_containers_execute_interactive_sends_tty_from_1_42(self):
         url = self._execute_url(command='sh', interactive=True, run=False,
                                 tty=True)
@@ -1043,3 +1065,61 @@ class CopyFromTest(testtools.TestCase):
 
         self.assertRaises(tarfile.ReadError,
                           self.mgr.copy_from, '1234', 'a.txt', self.dest)
+
+
+@mock.patch.object(containers.ContainerManager, 'execute_stream')
+class CopyToTest(testtools.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.mgr = containers.ContainerManager(utils.FakeAPI({}))
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_copy_to_keeps_directory_name_when_source_ends_in_slash(
+            self, execute_stream):
+        src = os.path.join(self.tmp, 'inputs')
+        os.mkdir(src)
+        with open(os.path.join(src, 'file'), 'wb') as f:
+            f.write(b'\x00\xff')
+
+        def read_archive(id, args, *, stdin):
+            with tarfile.open(fileobj=io.BytesIO(stdin.read())) as tar:
+                uploaded = tar.extractfile('inputs/file')
+                self.assertEqual(b'\x00\xff', uploaded.read())
+            return 0
+
+        execute_stream.side_effect = read_archive
+        self.assertIsNone(self.mgr.copy_to('1234', src + '/', '/srv'))
+        execute_stream.assert_called_once_with(
+            '1234', ['tar', 'xf', '-', '-C', '/srv'], stdin=mock.ANY)
+
+    def test_copy_to_reports_missing_source_even_if_tar_succeeds(
+            self, execute_stream):
+        # bsdtar accepts an empty input stream as an empty archive.
+        def read_until_eof(id, args, *, stdin):
+            stdin.read()
+            return 0
+
+        execute_stream.side_effect = read_until_eof
+        missing = os.path.join(self.tmp, 'missing')
+        self.assertRaises(FileNotFoundError,
+                          self.mgr.copy_to, '1234', missing, '/srv')
+
+    def test_copy_to_reports_tar_failure_when_tar_reads_no_input(
+            self, execute_stream):
+        src = os.path.join(self.tmp, 'large')
+        with open(src, 'wb') as f:
+            f.truncate(2 * 1024 * 1024)  # More than the pipe can hold.
+        # A missing destination can make tar exit before it reads stdin.
+        execute_stream.return_value = 2
+
+        exc = self.assertRaises(exceptions.CommandFailed,
+                                self.mgr.copy_to, '1234', src, '/srv')
+        self.assertEqual(2, exc.returncode)
+
+    def test_copy_to_requires_api_1_42(self, execute_stream):
+        self.mgr.api.api_version = api_versions.APIVersion('1.41')
+        self.assertRaises(exceptions.UnsupportedVersion,
+                          self.mgr.copy_to, '1234', self.tmp, '/srv')
+        execute_stream.assert_not_called()

@@ -10,8 +10,10 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-"""Read a command's output and exit code from a Kubernetes exec session."""
+"""Exchange command input and output over a Kubernetes exec session."""
 
+from concurrent import futures
+import contextlib
 import io
 import json
 
@@ -26,14 +28,18 @@ V5_PROTOCOL = 'v5.channel.k8s.io'
 
 # The first byte of each message says which channel it is on. ERROR carries
 # the command's result as a Kubernetes Status in JSON, sent for success too.
+# In v5, CLOSE is followed by the number of the channel to close.
+STDIN = 0
 STDOUT = 1
 STDERR = 2
 ERROR = 3
+CLOSE = 255
 
 
 def connect(url):
     """Start an exec session at the URL that containers.execute returned."""
-    ws = websocket.create_connection(url, subprotocols=[V5_PROTOCOL])
+    ws = websocket.create_connection(url, subprotocols=[V5_PROTOCOL],
+                                     enable_multithread=True)
     return ExecSession(ws)
 
 
@@ -54,11 +60,45 @@ class ExecSession(object):
         self.stream(stdout=out, stderr=err)
         return out.getvalue(), err.getvalue()
 
-    def stream(self, *, stdout=None, stderr=None):
-        """Write stdout and stderr as they arrive, then return the exit code.
+    def stream(self, *, stdin=None, stdout=None, stderr=None):
+        """Send input and read output until the command exits."""
+        if stdin is None:
+            return self._receive_output(stdout, stderr)
 
-        Discard stdout or stderr if the caller didn't supply a file for it.
-        """
+        # A command can fill its output pipe before it reads any input.
+        # Keep reading in a worker while the caller supplies stdin.
+        with futures.ThreadPoolExecutor(1) as pool:
+            receiver = pool.submit(self._receive_output, stdout, stderr)
+            try:
+                self._send_input(stdin, receiver)
+                return receiver.result()
+            finally:
+                # If the input read failed, wake the receiver before
+                # the pool waits for it to finish.
+                if not receiver.done():
+                    with contextlib.suppress(OSError):
+                        self._ws.abort()
+
+    def _send_input(self, stdin, receiver):
+        while not receiver.done():
+            # read1() returns available bytes without waiting for a full
+            # buffer. A live source can also return None while idle.
+            data = stdin.read1(65536)
+            if data is None:
+                continue
+            try:
+                if not data:
+                    self._ws.send_binary(bytes([CLOSE, STDIN]))
+                    return
+                self._ws.send_binary(bytes([STDIN]) + data)
+            except (BrokenPipeError, ConnectionResetError,
+                    websocket.WebSocketConnectionClosedException):
+                # The command can exit before consuming all the input.
+                # Let the receiver report the exit code.
+                return
+
+    def _receive_output(self, stdout, stderr):
+        """Write output as it arrives and return the command's exit code."""
         outputs = {STDOUT: stdout, STDERR: stderr}
         status_bytes = bytearray()
         while True:
