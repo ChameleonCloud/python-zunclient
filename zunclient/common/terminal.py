@@ -34,17 +34,27 @@ LOG = logging.getLogger(__name__)
 class Terminal:
     """Manage local terminal settings and read the window size."""
 
-    def setup_tty(self):
+    def __init__(self) -> None:
+        self.old_settings = None
+
+    def setup_tty(self) -> None:
+        """Enter raw mode once, preserving the original terminal settings."""
+        if self.old_settings is not None:
+            return
         if os.isatty(sys.stdin.fileno()):
             LOG.debug('putting tty into raw mode')
             self.old_settings = termios.tcgetattr(sys.stdin)
             tty.setraw(sys.stdin)
 
-    def restore_tty(self):
+    def restore_tty(self) -> None:
+        """Restore the terminal if setup saved its settings."""
+        if self.old_settings is None:
+            return
         if os.isatty(sys.stdin.fileno()):
             LOG.debug('restoring tty configuration')
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN,
                               self.old_settings)
+            self.old_settings = None
 
     def tty_size(self, fd):
         """Get the tty size
