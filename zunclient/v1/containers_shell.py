@@ -535,23 +535,9 @@ def do_logs(cs, args):
            action='store_true',
            default=False,
            help='Keep STDIN open and allocate a pseudo-TTY for interactive')
-def do_exec(cs, args):
+def do_exec(cs: client.Client, args: argparse.Namespace) -> int | None:
     """Execute command in a running container."""
-    opts = {}
-    opts['command'] = zun_utils.parse_command(args.command)
-    if args.interactive:
-        opts['interactive'] = True
-        opts['run'] = False
-    response = cs.containers.execute(args.container, **opts)
-    if args.interactive:
-        exec_id = response['exec_id']
-        url = response['proxy_url']
-        websocketclient.do_exec(cs, url, args.container, exec_id, "~", 0.5)
-    else:
-        output = response['output']
-        exit_code = response['exit_code']
-        print(output)
-        return exit_code
+    return exec_cli.execute(cs, args)
 
 
 @utils.arg('containers',
