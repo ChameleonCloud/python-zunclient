@@ -882,9 +882,10 @@ def do_top(cs, args):
            metavar='<destination>',
            help='The directory destination where save the source. '
                 'The format of this parameter is [container:]dest_path.')
-def do_cp(cs: client.Client, args: argparse.Namespace) -> None:
+def do_cp(cs: client.Client, args: argparse.Namespace) -> int:
     """Copy files/tars between a container and the local filesystem."""
-    exec_cli.copy(cs.containers, args.source, args.destination, 'zun cp')
+    return exec_cli.copy(cs.containers, args.source, args.destination,
+                         'zun cp')
 
 
 @utils.arg('container',

@@ -12,31 +12,62 @@
 
 """Handle cp for both zun and openstack appcontainer."""
 
+import functools
 import io
 import os
+import sys
 import tarfile
 
+from zunclient import api_versions
 from zunclient.common import file_transfer
+from zunclient import exceptions
 from zunclient.v1 import containers
 
 
+def _supports_streaming(manager: containers.ContainerManager) -> bool:
+    return manager.api_version >= api_versions.APIVersion('1.42')
+
+
 def copy(manager: containers.ContainerManager, source: str, destination: str,
-         usage: str) -> None:
-    """Copy a file or directory using the container archive endpoints."""
-    if ':' in source:
-        container, path = source.split(':', 1)
-        archive = manager.get_archive(id=container, path=path)
-        with tarfile.open(fileobj=io.BytesIO(archive['data'])) as tar:
-            tar.extractall(  # nosec B202
-                destination, filter=file_transfer.download_filter)
-    elif ':' in destination:
-        container, path = destination.split(':', 1)
-        data = io.BytesIO()
-        with tarfile.open(fileobj=data, mode='w') as tar:
-            tar.add(source, arcname=os.path.basename(source))
-        manager.put_archive(id=container, path=path, data=data.getvalue())
+         usage: str) -> int:
+    """Copy a file or directory and return the status for the shell."""
+    if _supports_streaming(manager):
+        execute = functools.partial(manager.execute_stream,
+                                    stderr=sys.stderr.buffer)
+        copy_from = functools.partial(file_transfer.download, execute)
+        copy_to = functools.partial(file_transfer.upload, execute)
     else:
-        print("Please check the parameters for zun copy!")
-        print("Usage:")
-        print(usage + " container:src_path dest_path|-")
-        print(usage + " src_path|- container:dest_path")
+        copy_from = functools.partial(_copy_from_archive, manager)
+        copy_to = functools.partial(_copy_to_archive, manager)
+
+    try:
+        if ':' in source:
+            container, path = source.split(':', 1)
+            copy_from(container, path, destination)
+        elif ':' in destination:
+            container, path = destination.split(':', 1)
+            copy_to(container, source, path)
+        else:
+            print("Please check the parameters for zun copy!")
+            print("Usage:")
+            print(usage + " container:src_path dest_path|-")
+            print(usage + " src_path|- container:dest_path")
+    except exceptions.CommandFailed as error:
+        return error.returncode
+    return 0
+
+
+def _copy_to_archive(manager: containers.ContainerManager, container: str,
+                     source: str, destination: str) -> None:
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w') as tar:
+        tar.add(source, arcname=os.path.basename(source))
+    manager.put_archive(id=container, path=destination, data=data.getvalue())
+
+
+def _copy_from_archive(manager: containers.ContainerManager, container: str,
+                       source: str, destination: str) -> None:
+    archive = manager.get_archive(id=container, path=source)
+    with tarfile.open(fileobj=io.BytesIO(archive['data'])) as tar:
+        tar.extractall(  # nosec B202
+            destination, filter=file_transfer.download_filter)

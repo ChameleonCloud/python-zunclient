@@ -1157,11 +1157,11 @@ class CopyContainer(command.Command):
                  'The format of this parameter is [container:]dest_path.')
         return parser
 
-    def take_action(self, parsed_args: argparse.Namespace) -> None:
+    def take_action(self, parsed_args: argparse.Namespace) -> int:
         client = _get_client(self, parsed_args)
-        exec_cli.copy(client.containers, parsed_args.source,
-                      parsed_args.destination,
-                      'openstack appcontainer cp')
+        return exec_cli.copy(client.containers, parsed_args.source,
+                             parsed_args.destination,
+                             'openstack appcontainer cp')
 
 
 class StatsContainer(command.ShowOne):

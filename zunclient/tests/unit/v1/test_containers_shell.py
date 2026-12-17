@@ -14,9 +14,11 @@ import os
 import tarfile
 from unittest import mock
 
+from zunclient import api_versions
 from zunclient.common.apiclient import exceptions as apiexec
 from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import exceptions
+from zunclient import shell
 from zunclient.tests.unit import utils
 from zunclient.tests.unit.v1 import shell_test_base
 from zunclient.v1 import containers_shell
@@ -249,6 +251,8 @@ class ShellTest(shell_test_base.TestCommandLineArgument):
         mock_run.assert_called_with(
             **_get_container_args(image='x', hostname='testhost'))
 
+    @mock.patch('zunclient.v1.containers.ContainerManager.api_version',
+                api_versions.APIVersion('1.41'))
     @mock.patch('zunclient.v1.containers.ContainerManager.get_archive')
     def test_zun_container_cp_applies_download_filter(self, mock_get_archive):
         download_dir = self.useFixture(utils.DownloadDir())
@@ -263,3 +267,8 @@ class ShellTest(shell_test_base.TestCommandLineArgument):
         self.assertEqual('/fake/absolute/target', os.readlink(link))
         with open(download_dir.outside) as f:
             self.assertEqual('original', f.read())
+
+    def test_cp_returns_copy_exit_code(self) -> None:
+        with mock.patch('zunclient.common.exec_cli.copy', return_value=2):
+            result = shell.OpenStackZunShell().main(['cp', 'input', 'x:/srv'])
+        self.assertEqual(2, result)
