@@ -1,0 +1,11 @@
+---
+upgrade:
+  - |
+    On Zun API 1.42 and later, use ``zun exec -it`` or
+    ``openstack appcontainer exec -it`` to open an interactive shell.
+    The ``-i`` (``--interactive``) option now forwards stdin without
+    allocating a terminal. Add ``-t`` (``--tty``) to allocate one.
+    If local stdin is a terminal, both clients warn on stderr when
+    you use ``-i`` without ``-t``.
+
+    On earlier API versions, keep using ``--interactive`` for a shell.

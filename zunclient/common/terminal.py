@@ -133,7 +133,18 @@ class WINCHHandler(object):
             signal.signal(signal.SIGWINCH, self.original_handler)
 
 
-class StreamingTerminal:
+class PollingStdin:
+    """Let the sender notice command exit even when stdin is idle."""
+
+    def read1(self, size: int) -> bytes | None:
+        """Return None while idle and empty bytes at EOF."""
+        ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+        if not ready:
+            return None
+        return os.read(sys.stdin.fileno(), size)
+
+
+class StreamingTerminal(PollingStdin):
     """Provide keyboard input and window sizes for one execute_stream call.
 
     Start watching for resizes on entry. Wait for the first read before
@@ -167,9 +178,4 @@ class StreamingTerminal:
         """Enter raw mode on the first read. Return None while idle."""
         # Keep keystrokes typed while the connection was opening.
         self.terminal.setup_tty(when=termios.TCSANOW)
-
-        # Give the sender a chance to forward resizes and notice command exit.
-        ready, _, _ = select.select([sys.stdin], [], [], 0.1)
-        if not ready:
-            return None
-        return os.read(sys.stdin.fileno(), size)
+        return super().read1(size)

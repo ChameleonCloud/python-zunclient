@@ -29,6 +29,11 @@ from zunclient.v1 import client
 from zunclient.v1 import containers
 
 
+INTERACTIVE_HELP = ('Forward stdin. Before API 1.42, this also allocates '
+                    'a terminal.')
+TTY_HELP = 'Allocate a terminal. Use -it for a shell (API 1.42 or later).'
+
+
 def _supports_streaming(manager: containers.ContainerManager) -> bool:
     return manager.api_version >= api_versions.APIVersion('1.42')
 
@@ -43,10 +48,14 @@ def execute(cs: client.Client, args: argparse.Namespace) -> int | None:
 def _via_execute_stream(
     manager: containers.ContainerManager, args: argparse.Namespace
 ) -> int:
-    if not args.interactive:
+    if not args.tty:
+        if args.interactive and sys.stdin.isatty():
+            print('WARNING: Forwarding stdin without a terminal. '
+                  'Use -it for an interactive shell.', file=sys.stderr)
         return manager.execute_stream(
             args.container,
             args.command,
+            stdin=terminal.PollingStdin() if args.interactive else None,  # -i
             stdout=sys.stdout.buffer,
             stderr=sys.stderr.buffer,
         )
@@ -58,12 +67,15 @@ def _via_execute_stream(
             stdout=sys.stdout.buffer,
             stderr=sys.stderr.buffer,
             tty=True,
-            stdin=console,
+            stdin=console if args.interactive else None,    # -it
             sizes=console.sizes,
         )
 
 
 def _via_execute(cs: client.Client, args: argparse.Namespace) -> int | None:
+    if args.tty:
+        raise exceptions.CommandError(
+            '--tty requires API 1.42. Use --interactive for a shell.')
     opts = {}
     opts['command'] = utils.parse_command(args.command)
     if args.interactive:

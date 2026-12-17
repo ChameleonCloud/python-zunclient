@@ -25,11 +25,11 @@ import sys
 import time
 from urllib import parse as urlparse
 
-import websocket
 from oslo_log import log as logging
+import websocket
 
-from zunclient.common import terminal
 from zunclient.common.apiclient import exceptions as acexceptions
+from zunclient.common import terminal
 from zunclient.common.websocketclient import exceptions
 
 LOG = logging.getLogger(__name__)

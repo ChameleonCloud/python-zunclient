@@ -227,7 +227,8 @@ class CreateContainer(command.ShowOne):
             action='append',
             default=[],
             metavar='<device_profile>',
-            help='Specify a device profile to request along with the container.'
+            help='Specify a device profile to request along with the '
+                 'container.'
         )
         return parser
 
@@ -608,11 +609,13 @@ class ExecContainer(command.Command):
             nargs=argparse.REMAINDER,
             help='The command to execute.')
         parser.add_argument(
-            '--interactive',
+            '-i', '--interactive',
             dest='interactive',
             action='store_true',
             default=False,
-            help='Keep STDIN open and allocate a pseudo-TTY for interactive')
+            help=exec_cli.INTERACTIVE_HELP)
+        parser.add_argument('-t', '--tty', action='store_true',
+                            help=exec_cli.TTY_HELP)
         return parser
 
     def take_action(self, parsed_args: argparse.Namespace) -> int | None:
@@ -926,7 +929,8 @@ class RunContainer(command.ShowOne):
             action='append',
             default=[],
             metavar='<device_profile>',
-            help='Specify a device profile to request along with the container.'
+            help='Specify a device profile to request along with the '
+                 'container.'
         )
         return parser
 

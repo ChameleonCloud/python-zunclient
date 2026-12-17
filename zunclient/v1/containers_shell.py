@@ -534,7 +534,8 @@ def do_logs(cs, args):
            dest='interactive',
            action='store_true',
            default=False,
-           help='Keep STDIN open and allocate a pseudo-TTY for interactive')
+           help=exec_cli.INTERACTIVE_HELP)
+@utils.arg('-t', '--tty', action='store_true', help=exec_cli.TTY_HELP)
 def do_exec(cs: client.Client, args: argparse.Namespace) -> int | None:
     """Execute command in a running container."""
     return exec_cli.execute(cs, args)
