@@ -10,6 +10,7 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+import argparse
 from unittest import mock
 
 import testtools
@@ -17,7 +18,75 @@ import testtools
 from zunclient import api_versions
 from zunclient.common import exec_cli
 from zunclient.common import file_transfer
+from zunclient.common import terminal
 from zunclient import exceptions
+
+
+class ExecuteTest(testtools.TestCase):
+
+    @mock.patch.object(exec_cli, 'sys')
+    def test_exec_streams_output_without_a_terminal(
+            self, streams: mock.Mock) -> None:
+        client = mock.Mock()
+        manager = client.containers
+        manager.api_version = api_versions.APIVersion('1.42')
+        manager.execute_stream.return_value = 3
+        args = argparse.Namespace(container='box', command=['ls', '/missing'],
+                                  interactive=False)
+
+        self.assertEqual(3, exec_cli.execute(client, args))
+        manager.execute_stream.assert_called_once_with(
+            'box', ['ls', '/missing'], stdout=streams.stdout.buffer,
+            stderr=streams.stderr.buffer)
+
+    @mock.patch.object(terminal, 'signal')
+    @mock.patch.object(terminal.Terminal, 'tty_size')
+    @mock.patch.object(exec_cli, 'sys')
+    def test_interactive_forwards_terminal_sizes(
+            self, streams: mock.Mock, tty_size: mock.Mock,
+            signal: mock.Mock) -> None:
+        client = mock.Mock()
+        manager = client.containers
+        manager.api_version = api_versions.APIVersion('1.42')
+        args = argparse.Namespace(container='box', command=['sh'],
+                                  interactive=True)
+        tty_size.side_effect = [(24, 80), (40, 120)]
+
+        def shell(container, command, *, tty, sizes, stdin, stdout,
+                  stderr) -> int:
+            self.assertEqual('box', container)
+            self.assertEqual(['sh'], command)
+            self.assertTrue(tty)
+            self.assertIsNotNone(stdin)
+            self.assertIs(streams.stdout.buffer, stdout)
+            self.assertIs(streams.stderr.buffer, stderr)
+            self.assertEqual((80, 24), sizes.get_nowait())
+            resize = signal.signal.call_args.args[1]
+            resize(signal.SIGWINCH, None)
+            self.assertEqual((120, 40), sizes.get_nowait())
+            return 23
+
+        manager.execute_stream.side_effect = shell
+        self.assertEqual(23, exec_cli.execute(client, args))
+        signal.signal.assert_called_with(
+            signal.SIGWINCH, signal.signal.return_value)
+
+    @mock.patch.object(exec_cli.websocketclient, 'do_exec')
+    def test_interactive_before_api_1_42(self, do_exec: mock.Mock) -> None:
+        client = mock.Mock()
+        manager = client.containers
+        manager.api_version = api_versions.APIVersion('1.41')
+        args = argparse.Namespace(container='box', command=['sh'],
+                                  interactive=True)
+        manager.execute.return_value = {
+            'proxy_url': 'wss://proxy', 'exec_id': 'session'}
+
+        exec_cli.execute(client, args)
+
+        manager.execute.assert_called_once_with(
+            'box', command='"sh"', interactive=True, run=False)
+        do_exec.assert_called_once_with(
+            client, 'wss://proxy', 'box', 'session', mock.ANY, mock.ANY)
 
 
 class CopyTest(testtools.TestCase):

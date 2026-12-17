@@ -234,8 +234,9 @@ class ShellTest(utils.TestCase):
     @mock.patch('zunclient.client.Client')
     def test_exec_returns_remote_exit_code(self, mock_client):
         self.make_env()
-        mock_client.return_value.containers.execute.return_value = {
-            'output': '', 'exit_code': 3}
+        manager = mock_client.return_value.containers
+        manager.api_version = self.discover_version.return_value
+        manager.execute.return_value = {'output': '', 'exit_code': 3}
 
         result = zunclient.shell.main()
 

@@ -21,6 +21,7 @@ import tarfile
 
 from zunclient import api_versions
 from zunclient.common import file_transfer
+from zunclient.common import terminal
 from zunclient.common import utils
 from zunclient.common.websocketclient import websocketclient
 from zunclient import exceptions
@@ -33,7 +34,36 @@ def _supports_streaming(manager: containers.ContainerManager) -> bool:
 
 
 def execute(cs: client.Client, args: argparse.Namespace) -> int | None:
-    """Return the command's exit code or None after an interactive session."""
+    """Return the exit code, or None for interactive exec before API 1.42."""
+    if _supports_streaming(cs.containers):
+        return _via_execute_stream(cs.containers, args)
+    return _via_execute(cs, args)
+
+
+def _via_execute_stream(
+    manager: containers.ContainerManager, args: argparse.Namespace
+) -> int:
+    if not args.interactive:
+        return manager.execute_stream(
+            args.container,
+            args.command,
+            stdout=sys.stdout.buffer,
+            stderr=sys.stderr.buffer,
+        )
+
+    with terminal.StreamingTerminal.open() as console:
+        return manager.execute_stream(
+            args.container,
+            args.command,
+            stdout=sys.stdout.buffer,
+            stderr=sys.stderr.buffer,
+            tty=True,
+            stdin=console,
+            sizes=console.sizes,
+        )
+
+
+def _via_execute(cs: client.Client, args: argparse.Namespace) -> int | None:
     opts = {}
     opts['command'] = utils.parse_command(args.command)
     if args.interactive:

@@ -18,7 +18,11 @@
 
 """Manage the local terminal for interactive container sessions."""
 
+from collections.abc import Generator
+import contextlib
 import os
+import queue
+import select
 import signal
 import sys
 import termios
@@ -36,14 +40,14 @@ class Terminal:
     def __init__(self) -> None:
         self.old_settings = None
 
-    def setup_tty(self) -> None:
+    def setup_tty(self, *, when: int = termios.TCSAFLUSH) -> None:
         """Enter raw mode once, preserving the original terminal settings."""
         if self.old_settings is not None:
             return
         if os.isatty(sys.stdin.fileno()):
             LOG.debug('putting tty into raw mode')
             self.old_settings = termios.tcgetattr(sys.stdin)
-            tty.setraw(sys.stdin)
+            tty.setraw(sys.stdin, when)
 
     def restore_tty(self) -> None:
         """Restore the terminal if setup saved its settings."""
@@ -56,15 +60,7 @@ class Terminal:
             self.old_settings = None
 
     def tty_size(self, fd: TextIO) -> tuple[int, int] | None:
-        """Get the tty size
-
-        Return a tuple (rows,cols) representing the size of the TTY `fd`.
-
-        The provided file descriptor should be the stdout stream of the TTY.
-
-        If the TTY size cannot be determined, returns None.
-        """
-
+        """Return (rows, columns) for the terminal, or None if unavailable."""
         if not os.isatty(fd.fileno()):
             return None
 
@@ -135,3 +131,45 @@ class WINCHHandler(object):
 
         if self.original_handler is not None:
             signal.signal(signal.SIGWINCH, self.original_handler)
+
+
+class StreamingTerminal:
+    """Provide keyboard input and window sizes for one execute_stream call.
+
+    Start watching for resizes on entry. Wait for the first read before
+    switching to raw mode so Ctrl-C can interrupt connection setup.
+    """
+
+    def __init__(self) -> None:
+        self.terminal = Terminal()
+        self.sizes = queue.SimpleQueue()
+
+    @classmethod
+    @contextlib.contextmanager
+    def open(cls) -> Generator['StreamingTerminal']:
+        console = cls()
+        with WINCHHandler(console):
+            console.handle_resize()
+            try:
+                yield console
+            finally:
+                console.terminal.restore_tty()
+
+    def handle_resize(self) -> None:
+        size = self.terminal.tty_size(sys.stdout)
+        if size is None:
+            size = self.terminal.tty_size(sys.stdin)
+        if size is not None:
+            rows, columns = size
+            self.sizes.put((int(columns), int(rows)))
+
+    def read1(self, size: int) -> bytes | None:
+        """Enter raw mode on the first read. Return None while idle."""
+        # Keep keystrokes typed while the connection was opening.
+        self.terminal.setup_tty(when=termios.TCSANOW)
+
+        # Give the sender a chance to forward resizes and notice command exit.
+        ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+        if not ready:
+            return None
+        return os.read(sys.stdin.fileno(), size)
