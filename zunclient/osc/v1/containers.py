@@ -11,17 +11,13 @@
 # under the License.
 
 import argparse
-from contextlib import closing
-import io
-import os
 from oslo_log import log as logging
-import tarfile
 import time
 
 from osc_lib.command import command
 from osc_lib import utils
 
-from zunclient.common import file_transfer
+from zunclient.common import exec_cli
 from zunclient.common import utils as zun_utils
 from zunclient.common.websocketclient import exceptions
 from zunclient.common.websocketclient import websocketclient
@@ -1161,41 +1157,11 @@ class CopyContainer(command.Command):
                  'The format of this parameter is [container:]dest_path.')
         return parser
 
-    def take_action(self, parsed_args):
+    def take_action(self, parsed_args: argparse.Namespace) -> int:
         client = _get_client(self, parsed_args)
-        if ':' in parsed_args.source:
-            source_parts = parsed_args.source.split(':', 1)
-            container_id = source_parts[0]
-            container_path = source_parts[1]
-            opts = {}
-            opts['id'] = container_id
-            opts['path'] = container_path
-
-            res = client.containers.get_archive(**opts)
-            dest_path = parsed_args.destination
-            tardata = io.BytesIO(res['data'])
-            with closing(tarfile.open(fileobj=tardata)) as tar:
-                tar.extractall(  # nosec B202
-                    dest_path, filter=file_transfer.download_filter)
-
-        elif ':' in parsed_args.destination:
-            dest_parts = parsed_args.destination.split(':', 1)
-            container_id = dest_parts[0]
-            container_path = dest_parts[1]
-            filename = os.path.split(parsed_args.source)[1]
-            opts = {}
-            opts['id'] = container_id
-            opts['path'] = container_path
-            tardata = io.BytesIO()
-            with closing(tarfile.open(fileobj=tardata, mode='w')) as tar:
-                tar.add(parsed_args.source, arcname=filename)
-            opts['data'] = tardata.getvalue()
-            client.containers.put_archive(**opts)
-        else:
-            print("Please check the parameters for zun copy!")
-            print("Usage:")
-            print("openstack appcontainer cp container:src_path dest_path|-")
-            print("openstack appcontainer cp src_path|- container:dest_path")
+        return exec_cli.copy(client.containers, parsed_args.source,
+                             parsed_args.destination,
+                             'openstack appcontainer cp')
 
 
 class StatsContainer(command.ShowOne):

@@ -16,6 +16,7 @@ from unittest import mock
 
 import testtools
 
+from zunclient import api_versions
 from zunclient.osc.v1 import containers
 from zunclient.tests.unit import utils
 
@@ -30,6 +31,7 @@ class CopyContainerTest(testtools.TestCase):
             utils.symlink('link', '/fake/absolute/target'),
             utils.member('../outside.txt', b'PWNED'))
         client = app.client_manager.container
+        client.containers.api_version = api_versions.APIVersion('1.41')
         client.containers.get_archive.return_value = {'data': archive}
         args = cmd.get_parser('cp').parse_args(['x:/f', download_dir.dest])
 
@@ -39,3 +41,9 @@ class CopyContainerTest(testtools.TestCase):
         self.assertEqual('/fake/absolute/target', os.readlink(link))
         with open(download_dir.outside) as f:
             self.assertEqual('original', f.read())
+
+    def test_cp_returns_copy_exit_code(self) -> None:
+        cmd = containers.CopyContainer(mock.Mock(), None)
+        args = cmd.get_parser('cp').parse_args(['x:/docs', 'downloads'])
+        with mock.patch('zunclient.common.exec_cli.copy', return_value=2):
+            self.assertEqual(2, cmd.run(args))
