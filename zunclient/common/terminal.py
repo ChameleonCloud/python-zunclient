@@ -18,13 +18,12 @@
 
 """Manage the local terminal for interactive container sessions."""
 
-import fcntl
 import os
 import signal
-import struct
 import sys
 import termios
 import tty
+from typing import TextIO
 
 from oslo_log import log as logging
 
@@ -56,7 +55,7 @@ class Terminal:
                               self.old_settings)
             self.old_settings = None
 
-    def tty_size(self, fd):
+    def tty_size(self, fd: TextIO) -> tuple[int, int] | None:
         """Get the tty size
 
         Return a tuple (rows,cols) representing the size of the TTY `fd`.
@@ -70,16 +69,14 @@ class Terminal:
             return None
 
         try:
-            dims = struct.unpack('hh', fcntl.ioctl(fd,
-                                                   termios.TIOCGWINSZ,
-                                                   'hhhh'))
-        except Exception:
+            size = os.get_terminal_size(fd.fileno())
+        except OSError:
             try:
-                dims = (os.environ['LINES'], os.environ['COLUMNS'])
-            except Exception:
+                return int(os.environ['LINES']), int(os.environ['COLUMNS'])
+            except (KeyError, ValueError):
                 return None
 
-        return dims
+        return size.lines, size.columns
 
 
 class WINCHHandler(object):

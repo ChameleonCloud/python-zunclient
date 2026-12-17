@@ -10,7 +10,9 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+import fcntl
 import os
+import struct
 import sys
 import termios
 from unittest import mock
@@ -30,6 +32,12 @@ class TerminalTest(testtools.TestCase):
         self.addCleanup(stdin.close)
         self.patch(sys, 'stdin', stdin)
         self.terminal = terminal.Terminal()
+
+    def test_tty_size_tracks_resizes(self) -> None:
+        for size in [(24, 100), (40, 132)]:
+            winsize = struct.pack('HHHH', *size, 0, 0)
+            fcntl.ioctl(sys.stdin, termios.TIOCSWINSZ, winsize)
+            self.assertEqual(size, self.terminal.tty_size(sys.stdin))
 
     def test_cleanup_after_reading_settings_fails(self) -> None:
         with mock.patch('termios.tcgetattr', side_effect=termios.error):
