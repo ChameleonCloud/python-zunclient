@@ -17,22 +17,19 @@
 #    under the License.
 
 import errno
-import fcntl
 import os
-from oslo_log import log as logging
 import select
-import signal
 import socket
 import ssl
-import struct
 import sys
-import termios
 import time
-import tty
 from urllib import parse as urlparse
+
+from oslo_log import log as logging
 import websocket
 
 from zunclient.common.apiclient import exceptions as acexceptions
+from zunclient.common import terminal
 from zunclient.common.websocketclient import exceptions
 
 LOG = logging.getLogger(__name__)
@@ -51,6 +48,7 @@ class BaseClient(object):
         self.escape = escape
         self.close_wait = close_wait
         self.cs = zunclient
+        self.terminal = terminal.Terminal()
 
     def connect(self):
         raise NotImplementedError()
@@ -84,16 +82,16 @@ class BaseClient(object):
 
         self.start_of_line = False
         self.read_escape = False
-        with WINCHHandler(self):
+        with terminal.WINCHHandler(self):
             try:
-                self.setup_tty()
+                self.terminal.setup_tty()
                 self.run_forever()
             except socket.error as e:
                 raise exceptions.ConnectionFailed(e)
             except websocket.WebSocketConnectionClosedException as e:
                 raise exceptions.Disconnected(e)
             finally:
-                self.restore_tty()
+                self.terminal.restore_tty()
 
     def run_forever(self):
         LOG.debug('starting main loop in client')
@@ -124,18 +122,6 @@ class BaseClient(object):
             if quitting and time.time() > when:
                 LOG.debug('quitting')
                 break
-
-    def setup_tty(self):
-        if os.isatty(sys.stdin.fileno()):
-            LOG.debug('putting tty into raw mode')
-            self.old_settings = termios.tcgetattr(sys.stdin)
-            tty.setraw(sys.stdin)
-
-    def restore_tty(self):
-        if os.isatty(sys.stdin.fileno()):
-            LOG.debug('restoring tty configuration')
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN,
-                              self.old_settings)
 
     def handle_stdin(self, event):
         if event in (select.POLLHUP, select.POLLNVAL):
@@ -191,7 +177,7 @@ class BaseClient(object):
         If `size` is not None, it must be a tuple of (height,width), otherwise
         it will be determined by the size of the current TTY.
         """
-        size = self.tty_size(sys.stdout)
+        size = self.terminal.tty_size(sys.stdout)
 
         if size is not None:
             rows, cols = size
@@ -201,31 +187,6 @@ class BaseClient(object):
                 pass
             except acexceptions.BadRequest:
                 pass
-
-    def tty_size(self, fd):
-        """Get the tty size
-
-        Return a tuple (rows,cols) representing the size of the TTY `fd`.
-
-        The provided file descriptor should be the stdout stream of the TTY.
-
-        If the TTY size cannot be determined, returns None.
-        """
-
-        if not os.isatty(fd.fileno()):
-            return None
-
-        try:
-            dims = struct.unpack('hh', fcntl.ioctl(fd,
-                                                   termios.TIOCGWINSZ,
-                                                   'hhhh'))
-        except Exception:
-            try:
-                dims = (os.environ['LINES'], os.environ['COLUMNS'])
-            except Exception:
-                return None
-
-        return dims
 
 
 class WebSocketClient(BaseClient):
@@ -319,64 +280,6 @@ class ExecClient(WebSocketClient):
         width = str(width)
 
         self.cs.containers.execute_resize(self.id, self.exec_id, width, height)
-
-
-class WINCHHandler(object):
-    """WINCH Signal handler
-
-    WINCH Signal handler to keep the PTY correctly sized.
-    """
-
-    def __init__(self, client):
-        """Initialize a new WINCH handler for the given PTY.
-
-        Initializing a handler has no immediate side-effects. The `start()`
-        method must be invoked for the signals to be trapped.
-        """
-
-        self.client = client
-        self.original_handler = None
-
-    def __enter__(self):
-        """Enter
-
-        Invoked on entering a `with` block.
-        """
-
-        self.start()
-        return self
-
-    def __exit__(self, *_):
-        """Exit
-
-        Invoked on exiting a `with` block.
-        """
-
-        self.stop()
-
-    def start(self):
-        """Start
-
-        Start trapping WINCH signals and resizing the PTY.
-        This method saves the previous WINCH handler so it can be restored on
-        `stop()`.
-        """
-
-        def handle(signum, frame):
-            if signum == signal.SIGWINCH:
-                LOG.debug("Send command to resize the tty session")
-                self.client.handle_resize()
-
-        self.original_handler = signal.signal(signal.SIGWINCH, handle)
-
-    def stop(self):
-        """stop
-
-        Stop trapping WINCH signals and restore the previous WINCH handler.
-        """
-
-        if self.original_handler is not None:
-            signal.signal(signal.SIGWINCH, self.original_handler)
 
 
 def do_attach(zunclient, url, container_id, escape, close_wait):

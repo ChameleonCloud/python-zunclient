@@ -227,7 +227,8 @@ class CreateContainer(command.ShowOne):
             action='append',
             default=[],
             metavar='<device_profile>',
-            help='Specify a device profile to request along with the container.'
+            help='Specify a device profile to request along with the '
+                 'container.'
         )
         return parser
 
@@ -608,31 +609,18 @@ class ExecContainer(command.Command):
             nargs=argparse.REMAINDER,
             help='The command to execute.')
         parser.add_argument(
-            '--interactive',
+            '-i', '--interactive',
             dest='interactive',
             action='store_true',
             default=False,
-            help='Keep STDIN open and allocate a pseudo-TTY for interactive')
+            help=exec_cli.INTERACTIVE_HELP)
+        parser.add_argument('-t', '--tty', action='store_true',
+                            help=exec_cli.TTY_HELP)
         return parser
 
-    def take_action(self, parsed_args):
+    def take_action(self, parsed_args: argparse.Namespace) -> int | None:
         client = _get_client(self, parsed_args)
-        container = parsed_args.container
-        opts = {}
-        opts['command'] = zun_utils.parse_command(parsed_args.command)
-        if parsed_args.interactive:
-            opts['interactive'] = True
-            opts['run'] = False
-        response = client.containers.execute(container, **opts)
-        if parsed_args.interactive:
-            exec_id = response['exec_id']
-            url = response['proxy_url']
-            websocketclient.do_exec(client, url, container, exec_id, "~", 0.5)
-        else:
-            output = response['output']
-            exit_code = response['exit_code']
-            print(output)
-            return exit_code
+        return exec_cli.execute(client, parsed_args)
 
 
 class LogsContainer(command.Command):
@@ -941,7 +929,8 @@ class RunContainer(command.ShowOne):
             action='append',
             default=[],
             metavar='<device_profile>',
-            help='Specify a device profile to request along with the container.'
+            help='Specify a device profile to request along with the '
+                 'container.'
         )
         return parser
 
